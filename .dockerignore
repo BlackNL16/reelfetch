@@ -1,0 +1,12 @@
+.git
+.gitignore
+.codex
+.env
+.env.*
+data
+downloads
+node_modules
+*.log
+design
+test
+README.md
