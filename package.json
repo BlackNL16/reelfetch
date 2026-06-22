@@ -1,0 +1,13 @@
+{
+  "name": "reelfetch",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted M3U movie and series download manager",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --experimental-test-isolation=none"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

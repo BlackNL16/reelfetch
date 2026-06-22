@@ -1,0 +1,2155 @@
+const http = require("node:http");
+const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const path = require("node:path");
+const { URL } = require("node:url");
+const {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  randomUUID,
+  scryptSync,
+  timingSafeEqual,
+  verify: verifySignature
+} = require("node:crypto");
+const { SqliteStore } = require("./storage");
+
+loadEnv(path.join(__dirname, ".env"));
+
+const PORT = Number(process.env.PORT || 8787);
+const DOWNLOAD_DIR = path.resolve(__dirname, process.env.DOWNLOAD_DIR || "/downloads");
+const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || "data");
+const DATABASE_FILE = path.join(DATA_DIR, "reelfetch.db");
+const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const MONITORED_FILE = path.join(DATA_DIR, "monitored.json");
+const DOWNLOAD_HISTORY_FILE = path.join(DATA_DIR, "download-history.json");
+const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT_DOWNLOADS || 2));
+const PUBLIC_DIR = path.join(__dirname, "public");
+const store = new SqliteStore(DATABASE_FILE);
+
+let library = [];
+let settings = {
+  playlistUrl: process.env.M3U_URL || "",
+  movieDownloadPath: process.env.MOVIES_DOWNLOAD_DIR || "/downloads/Movies",
+  seriesDownloadPath: process.env.SERIES_DOWNLOAD_DIR || "/downloads/Series",
+  adultContentEnabled: false,
+  authMode: "none",
+  basicUsername: "",
+  basicPasswordHash: "",
+  oidcIssuer: "",
+  oidcClientId: "",
+  oidcClientSecret: "",
+  oidcBaseUrl: "",
+  oidcForceLogin: true,
+  oidcGroupsClaim: "groups",
+  oidcAdminGroup: "reelfetch-admins",
+  oidcUserGroup: "reelfetch-users",
+  oidcUnmatchedRole: "deny",
+  sonarrUrl: "",
+  sonarrApiKey: "",
+  radarrUrl: "",
+  radarrApiKey: "",
+  queueRetentionHours: 24,
+  monitorIntervalMinutes: monitorInterval(process.env.MONITOR_INTERVAL_MINUTES, 15)
+};
+let users = [];
+let monitored = [];
+let downloadHistory = [];
+let libraryMeta = { refreshedAt: null, error: null, sourceConfigured: Boolean(settings.playlistUrl) };
+const queue = [];
+const clients = new Set();
+const sessions = new Map();
+const oidcFlows = new Map();
+const loginFailures = new Map();
+const downloadControllers = new Map();
+const activeDownloads = new Set();
+const AUTH_MODES = new Set(["none", "basic", "forms", "oidc"]);
+const USER_ROLES = new Set(["admin", "user"]);
+const OIDC_UNMATCHED_ROLES = new Set(["deny", "user"]);
+const SKYHOOK_TIMEOUT = 15000;
+const SERVARR_TIMEOUT = 15000;
+const MAX_DOWNLOAD_HISTORY = 50000;
+let refreshPromise = null;
+let monitorTimer = null;
+let cleanupTimer = null;
+let shuttingDown = false;
+
+function loadEnv(file) {
+  if (!fs.existsSync(file)) return;
+  const text = fs.readFileSync(file, "utf8");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const index = line.indexOf("=");
+    if (index < 1) continue;
+    const key = line.slice(0, index).trim();
+    const value = line.slice(index + 1).trim().replace(/^(['"])(.*)\1$/, "$2");
+    if (!(key in process.env)) process.env[key] = value;
+  }
+}
+
+function parseAttributes(line) {
+  const attributes = {};
+  const regex = /([\w-]+)="([^"]*)"/g;
+  for (const match of line.matchAll(regex)) attributes[match[1]] = match[2];
+  return attributes;
+}
+
+function splitExtinf(line) {
+  let quoted = false;
+  for (let index = 0; index < line.length; index += 1) {
+    if (line[index] === '"') quoted = !quoted;
+    if (line[index] === "," && !quoted) {
+      return { metadata: line.slice(0, index), title: line.slice(index + 1).trim() };
+    }
+  }
+  return { metadata: line, title: "" };
+}
+
+function cleanTitle(title) {
+  return title
+    .replace(/^\s*(?:[A-Z]{2,4}\s*[:|]\s*)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function episodeInfo(title) {
+  const patterns = [
+    /\bS(\d{1,2})\s*E(\d{1,3})\b/i,
+    /\b(\d{1,2})x(\d{1,3})\b/i,
+    /\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b/i
+  ];
+  for (const pattern of patterns) {
+    const match = title.match(pattern);
+    if (match) {
+      const markerIndex = match.index || 0;
+      return {
+        season: Number(match[1]),
+        episode: Number(match[2]),
+        seriesTitle: cleanTitle(title.slice(0, markerIndex).replace(/[-_.]+$/, "").trim())
+      };
+    }
+  }
+  return null;
+}
+
+function classifyEntry(group, title, url) {
+  const text = `${group} ${title} ${url}`.toLowerCase();
+  const episode = episodeInfo(title);
+  if (episode || /\b(series|shows?|episodes?|seasons?)\b/.test(text)) return "series";
+  if (/\b(movie|movies|vod|films?|cinema)\b/.test(text)) return "movie";
+  if (/\b(live|news|sport|sports|radio|24\/7|channel|channels|music)\b/.test(text)) return "live";
+  if (/\.(mp4|mkv|avi|mov|m4v)(?:\?|$)/i.test(url)) return "movie";
+  return "live";
+}
+
+function isAdultEntry(group, title) {
+  const groupText = group.toLowerCase();
+  const titleText = title.toLowerCase();
+  const adultGroup = /\b(adult|adults|xxx|porn|porno|erotic|erotica)\b/.test(groupText) || /(?:^|\W)18\+(?:\W|$)/.test(groupText);
+  const explicitTitle = /\b(xxx|porn|porno|pornhub|brazzers)\b/.test(titleText) || /(?:^|\W)18\+(?:\W|$)/.test(titleText);
+  return adultGroup || explicitTitle;
+}
+
+function extractYear(title) {
+  const parenthesized = title.match(/\((19\d{2}|20\d{2})\)/);
+  if (parenthesized) return Number(parenthesized[1]);
+  const matches = [...title.matchAll(/\b(19\d{2}|20\d{2})\b/g)];
+  return matches.length ? Number(matches.at(-1)[1]) : null;
+}
+
+function stableId(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function parseM3U(text) {
+  const rows = [];
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith("#EXTINF:")) continue;
+    let url = "";
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const candidate = lines[next].trim();
+      if (!candidate || candidate.startsWith("#")) continue;
+      url = candidate;
+      index = next;
+      break;
+    }
+    if (!url) continue;
+    const { metadata, title: listedTitle } = splitExtinf(line);
+    const attributes = parseAttributes(metadata);
+    const rawTitle = listedTitle || attributes["tvg-name"] || "Untitled";
+    const title = cleanTitle(attributes["tvg-name"] || rawTitle);
+    const group = attributes["group-title"] || "Uncategorized";
+    const type = classifyEntry(group, title, url);
+    if (type === "live") continue;
+    const episode = type === "series" ? episodeInfo(title) : null;
+    rows.push({
+      id: stableId(url),
+      type,
+      title,
+      displayTitle: episode?.seriesTitle || title,
+      group,
+      isAdult: isAdultEntry(group, title),
+      logo: attributes["tvg-logo"] || "",
+      url,
+      year: extractYear(title),
+      season: episode?.season || null,
+      episode: episode?.episode || null
+    });
+  }
+
+  const movies = rows.filter((item) => item.type === "movie").map((item) => ({
+    ...item,
+    genres: [item.group],
+    items: [{ id: item.id, title: item.title, url: item.url }]
+  }));
+
+  const seriesGroups = new Map();
+  for (const episode of rows.filter((item) => item.type === "series")) {
+    const key = `${episode.displayTitle.toLowerCase()}|${episode.group.toLowerCase()}`;
+    if (!seriesGroups.has(key)) {
+      seriesGroups.set(key, {
+        id: `series-${stableId(key)}`,
+        type: "series",
+        title: episode.displayTitle,
+        displayTitle: episode.displayTitle,
+        group: episode.group,
+        genres: [episode.group],
+        logo: episode.logo,
+        year: episode.year,
+        items: []
+      });
+    }
+    const series = seriesGroups.get(key);
+    if (!series.logo && episode.logo) series.logo = episode.logo;
+    series.items.push(episode);
+  }
+
+  const series = [...seriesGroups.values()].map((item) => ({
+    ...item,
+    seasons: [...new Set(item.items.map((episode) => episode.season).filter(Boolean))].sort((a, b) => a - b),
+    episodeCount: item.items.length
+  }));
+
+  return [...movies, ...series].sort((a, b) => a.title.localeCompare(b.title));
+}
+
+async function performLibraryRefresh() {
+  if (!settings.playlistUrl) throw new Error("Playlist URL is not configured");
+  const response = await fetch(settings.playlistUrl, {
+    headers: { "user-agent": "ReelFetch/1.0" },
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!response.ok) throw new Error(`Playlist request failed with ${response.status}`);
+  const text = await response.text();
+  library = parseM3U(text);
+  libraryMeta = {
+    refreshedAt: new Date().toISOString(),
+    error: null,
+    sourceConfigured: true,
+    itemCount: library.length
+  };
+  await reconcileMonitoredDownloads();
+  broadcast("library", libraryMeta);
+  return library;
+}
+
+function refreshLibrary() {
+  if (!refreshPromise) {
+    refreshPromise = performLibraryRefresh().finally(() => {
+      refreshPromise = null;
+    });
+  }
+  return refreshPromise;
+}
+
+function monitorInterval(value, fallback = 15) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(5, Math.min(1440, parsed)) : fallback;
+}
+
+async function loadSettings() {
+  try {
+    const saved = store.loadSettings();
+    if (saved) settings = {
+      playlistUrl: typeof saved.playlistUrl === "string" ? saved.playlistUrl : settings.playlistUrl,
+      movieDownloadPath: typeof saved.movieDownloadPath === "string" && saved.movieDownloadPath.trim()
+        ? saved.movieDownloadPath.trim()
+        : settings.movieDownloadPath,
+      seriesDownloadPath: typeof saved.seriesDownloadPath === "string" && saved.seriesDownloadPath.trim()
+        ? saved.seriesDownloadPath.trim()
+        : settings.seriesDownloadPath,
+      adultContentEnabled: saved.adultContentEnabled === true,
+      authMode: AUTH_MODES.has(saved.authMode) ? saved.authMode : "none",
+      basicUsername: typeof saved.basicUsername === "string" ? saved.basicUsername : "",
+      basicPasswordHash: typeof saved.basicPasswordHash === "string" ? saved.basicPasswordHash : "",
+      oidcIssuer: typeof saved.oidcIssuer === "string" ? saved.oidcIssuer : "",
+      oidcClientId: typeof saved.oidcClientId === "string" ? saved.oidcClientId : "",
+      oidcClientSecret: typeof saved.oidcClientSecret === "string" ? saved.oidcClientSecret : "",
+      oidcBaseUrl: typeof saved.oidcBaseUrl === "string" ? saved.oidcBaseUrl : "",
+      oidcForceLogin: saved.oidcForceLogin !== false,
+      oidcGroupsClaim: typeof saved.oidcGroupsClaim === "string" ? saved.oidcGroupsClaim : "groups",
+      oidcAdminGroup: typeof saved.oidcAdminGroup === "string" ? saved.oidcAdminGroup : "reelfetch-admins",
+      oidcUserGroup: typeof saved.oidcUserGroup === "string" ? saved.oidcUserGroup : "reelfetch-users",
+      oidcUnmatchedRole: OIDC_UNMATCHED_ROLES.has(saved.oidcUnmatchedRole) ? saved.oidcUnmatchedRole : "deny",
+      sonarrUrl: typeof saved.sonarrUrl === "string" ? saved.sonarrUrl.replace(/\/+$/, "") : "",
+      sonarrApiKey: typeof saved.sonarrApiKey === "string" ? saved.sonarrApiKey : "",
+      radarrUrl: typeof saved.radarrUrl === "string" ? saved.radarrUrl.replace(/\/+$/, "") : "",
+      radarrApiKey: typeof saved.radarrApiKey === "string" ? saved.radarrApiKey : "",
+      queueRetentionHours: Number.isFinite(Number(saved.queueRetentionHours))
+        ? Math.max(1, Math.min(720, Number(saved.queueRetentionHours)))
+        : 24,
+      monitorIntervalMinutes: monitorInterval(saved.monitorIntervalMinutes, settings.monitorIntervalMinutes)
+    };
+  } catch (error) {
+    console.error("Could not load settings:", error);
+  }
+  libraryMeta.sourceConfigured = Boolean(settings.playlistUrl);
+}
+
+async function saveSettings(next) {
+  settings = {
+    playlistUrl: typeof next.playlistUrl === "string" ? next.playlistUrl.trim() : settings.playlistUrl,
+    movieDownloadPath: typeof next.movieDownloadPath === "string" && next.movieDownloadPath.trim()
+      ? next.movieDownloadPath.trim()
+      : settings.movieDownloadPath,
+    seriesDownloadPath: typeof next.seriesDownloadPath === "string" && next.seriesDownloadPath.trim()
+      ? next.seriesDownloadPath.trim()
+      : settings.seriesDownloadPath,
+    adultContentEnabled: next.adultContentEnabled === true,
+    authMode: AUTH_MODES.has(next.authMode) ? next.authMode : settings.authMode,
+    basicUsername: typeof next.basicUsername === "string" ? next.basicUsername.trim() : settings.basicUsername,
+    basicPasswordHash: typeof next.basicPasswordHash === "string" ? next.basicPasswordHash : settings.basicPasswordHash,
+    oidcIssuer: typeof next.oidcIssuer === "string" ? next.oidcIssuer.trim().replace(/\/+$/, "") : settings.oidcIssuer,
+    oidcClientId: typeof next.oidcClientId === "string" ? next.oidcClientId.trim() : settings.oidcClientId,
+    oidcClientSecret: typeof next.oidcClientSecret === "string" ? next.oidcClientSecret : settings.oidcClientSecret,
+    oidcBaseUrl: typeof next.oidcBaseUrl === "string" ? next.oidcBaseUrl.trim().replace(/\/+$/, "") : settings.oidcBaseUrl,
+    oidcForceLogin: next.oidcForceLogin !== false,
+    oidcGroupsClaim: typeof next.oidcGroupsClaim === "string" ? next.oidcGroupsClaim.trim() : settings.oidcGroupsClaim,
+    oidcAdminGroup: typeof next.oidcAdminGroup === "string" ? next.oidcAdminGroup.trim() : settings.oidcAdminGroup,
+    oidcUserGroup: typeof next.oidcUserGroup === "string" ? next.oidcUserGroup.trim() : settings.oidcUserGroup,
+    oidcUnmatchedRole: OIDC_UNMATCHED_ROLES.has(next.oidcUnmatchedRole) ? next.oidcUnmatchedRole : settings.oidcUnmatchedRole,
+    sonarrUrl: typeof next.sonarrUrl === "string" ? next.sonarrUrl.trim().replace(/\/+$/, "") : settings.sonarrUrl,
+    sonarrApiKey: typeof next.sonarrApiKey === "string" ? next.sonarrApiKey : settings.sonarrApiKey,
+    radarrUrl: typeof next.radarrUrl === "string" ? next.radarrUrl.trim().replace(/\/+$/, "") : settings.radarrUrl,
+    radarrApiKey: typeof next.radarrApiKey === "string" ? next.radarrApiKey : settings.radarrApiKey,
+    queueRetentionHours: Number.isFinite(Number(next.queueRetentionHours))
+      ? Math.max(1, Math.min(720, Number(next.queueRetentionHours)))
+      : settings.queueRetentionHours,
+    monitorIntervalMinutes: monitorInterval(next.monitorIntervalMinutes, settings.monitorIntervalMinutes)
+  };
+  store.saveSettings(settings);
+  libraryMeta.sourceConfigured = Boolean(settings.playlistUrl);
+}
+
+async function loadUsers() {
+  try {
+    const saved = store.loadUsers();
+    users = Array.isArray(saved) ? saved.filter((user) => user && user.id && USER_ROLES.has(user.role)) : [];
+  } catch (error) {
+    console.error("Could not load users:", error);
+  }
+  if (!users.length && settings.basicUsername && settings.basicPasswordHash) {
+    users.push({
+      id: randomUUID(),
+      source: "local",
+      username: settings.basicUsername,
+      displayName: settings.basicUsername,
+      passwordHash: settings.basicPasswordHash,
+      role: "admin",
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null
+    });
+    await saveUsers();
+  }
+}
+
+async function saveUsers() {
+  store.saveUsers(users);
+}
+
+async function loadMonitored() {
+  try {
+    const saved = store.loadMonitored();
+    monitored = Array.isArray(saved) ? saved.filter((item) => item && item.id && item.mediaId && item.type) : [];
+  } catch (error) {
+    console.error("Could not load monitored titles:", error);
+  }
+}
+
+async function saveMonitored() {
+  store.saveMonitored(monitored);
+}
+
+async function loadDownloadHistory() {
+  try {
+    const saved = store.loadDownloadHistory();
+    downloadHistory = Array.isArray(saved) ? saved.filter((item) => item && item.key && item.completedAt) : [];
+  } catch (error) {
+    console.error("Could not load download history:", error);
+  }
+}
+
+async function saveDownloadHistory() {
+  store.saveDownloadHistory(downloadHistory);
+}
+
+async function loadQueueJobs() {
+  const saved = store.loadQueueJobs();
+  for (const job of saved.filter((item) => item && item.id && item.item && item.status)) {
+    if (job.status === "downloading") {
+      job.status = "queued";
+      job.startedAt = null;
+      job.downloadedBytes = 0;
+      job.speed = 0;
+      job.recoveredAt = new Date().toISOString();
+      job.recoveryNote = "Requeued after ReelFetch restarted";
+      store.saveQueueJob(job);
+    }
+    queue.push(job);
+  }
+  cleanupFinishedQueue();
+}
+
+function persistQueueJob(job) {
+  store.saveQueueJob(job);
+}
+
+function publicUser(user) {
+  return {
+    id: user.id,
+    source: user.source,
+    username: user.username,
+    displayName: user.displayName || user.username,
+    role: user.role,
+    enabled: user.enabled !== false,
+    groups: user.groups || [],
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt || null
+  };
+}
+
+function localUserByUsername(username) {
+  return users.find((user) => user.source === "local" && user.enabled !== false && safeEqualText(user.username, username));
+}
+
+function authenticateLocalUser(username, password) {
+  const user = localUserByUsername(username);
+  return user && verifyPassword(password, user.passwordHash) ? user : null;
+}
+
+function mapGroupsToRole(groups, mapping) {
+  const normalized = new Set(groups.map(String));
+  if (mapping.adminGroup && normalized.has(mapping.adminGroup)) return "admin";
+  if (mapping.userGroup && normalized.has(mapping.userGroup)) return "user";
+  return mapping.unmatchedRole === "user" ? "user" : null;
+}
+
+function roleFromOidcGroups(groups) {
+  return mapGroupsToRole(groups, {
+    adminGroup: settings.oidcAdminGroup,
+    userGroup: settings.oidcUserGroup,
+    unmatchedRole: settings.oidcUnmatchedRole
+  });
+}
+
+function claimValues(claims, claimName) {
+  const value = claimName.split(".").reduce((current, key) => current?.[key], claims);
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value === "string") return value.split(/[,\s]+/).filter(Boolean);
+  return [];
+}
+
+async function provisionOidcUser(claims) {
+  const groups = claimValues(claims, settings.oidcGroupsClaim);
+  const role = roleFromOidcGroups(groups);
+  if (!role) throw new Error("Your OpenID Connect groups do not grant ReelFetch access");
+  const subject = `${settings.oidcIssuer}|${claims.sub}`;
+  let user = users.find((candidate) => candidate.source === "oidc" && candidate.subject === subject);
+  if (!user) {
+    user = {
+      id: randomUUID(),
+      source: "oidc",
+      subject,
+      username: claims.preferred_username || claims.email || claims.sub,
+      displayName: claims.name || claims.preferred_username || claims.email || claims.sub,
+      role,
+      groups,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString()
+    };
+    users.push(user);
+  } else {
+    if (user.enabled === false) throw new Error("This ReelFetch account is disabled");
+    user.username = claims.preferred_username || claims.email || user.username;
+    user.displayName = claims.name || claims.preferred_username || claims.email || user.displayName;
+    user.role = role;
+    user.groups = groups;
+    user.lastLoginAt = new Date().toISOString();
+  }
+  await saveUsers();
+  return user;
+}
+
+async function ensureLocalAdmin(username, passwordHash) {
+  if (!username || !passwordHash) return null;
+  let user = users.find((candidate) => candidate.source === "local" && candidate.username === username);
+  if (!user) {
+    user = {
+      id: randomUUID(),
+      source: "local",
+      username,
+      displayName: username,
+      passwordHash,
+      role: "admin",
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null
+    };
+    users.push(user);
+  } else {
+    user.passwordHash = passwordHash;
+    user.role = "admin";
+    user.enabled = true;
+  }
+  await saveUsers();
+  return user;
+}
+
+function enabledAdminCount(excludingId = null) {
+  return users.filter((user) => user.id !== excludingId && user.enabled !== false && user.role === "admin").length;
+}
+
+function hashPassword(password) {
+  const salt = randomBytes(16).toString("hex");
+  const hash = scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, expectedHex] = String(stored).split(":");
+  if (!salt || !expectedHex) return false;
+  const actual = scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function parseCookies(request) {
+  return Object.fromEntries((request.headers.cookie || "").split(";").map((part) => {
+    const index = part.indexOf("=");
+    return index < 0 ? ["", ""] : [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1))];
+  }).filter(([key]) => key));
+}
+
+function basicUser(request) {
+  const header = request.headers.authorization || "";
+  if (!header.startsWith("Basic ")) return null;
+  try {
+    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+    const separator = decoded.indexOf(":");
+    const username = separator >= 0 ? decoded.slice(0, separator) : decoded;
+    const password = separator >= 0 ? decoded.slice(separator + 1) : "";
+    return authenticateLocalUser(username, password);
+  } catch {
+    return null;
+  }
+}
+
+function authenticatedSession(request) {
+  const token = parseCookies(request).reelfetch_session;
+  const session = token ? sessions.get(token) : null;
+  if (!session || session.expiresAt < Date.now()) {
+    if (token) sessions.delete(token);
+    return null;
+  }
+  const user = users.find((candidate) => candidate.id === session.userId && candidate.enabled !== false);
+  if (!user) {
+    sessions.delete(token);
+    return null;
+  }
+  return { ...session, user };
+}
+
+function isPublicPath(pathname) {
+  return pathname === "/api/auth/status"
+    || pathname === "/api/health"
+    || pathname === "/auth/login"
+    || pathname === "/auth/local"
+    || pathname === "/auth/callback"
+    || pathname === "/auth/logout";
+}
+
+function authenticationResult(request, pathname) {
+  if (isPublicPath(pathname)) return { ok: true, user: null };
+  if (settings.authMode === "none") {
+    return { ok: true, user: { id: "anonymous-admin", username: "anonymous", displayName: "Anonymous", role: "admin", source: "none" } };
+  }
+  if (settings.authMode === "basic") {
+    const user = basicUser(request);
+    return { ok: Boolean(user), mode: "basic", user };
+  }
+  const session = authenticatedSession(request);
+  return { ok: Boolean(session), mode: settings.authMode, user: session?.user || null };
+}
+
+function unauthorized(request, response, mode) {
+  if (mode === "basic") {
+    response.writeHead(401, {
+      "content-type": "application/json; charset=utf-8",
+      "www-authenticate": 'Basic realm="ReelFetch", charset="UTF-8"'
+    });
+    return response.end(JSON.stringify({ error: "Authentication required" }));
+  }
+  if (request.url.startsWith("/api/")) return json(response, 401, { error: "Authentication required", loginUrl: "/auth/login" });
+  response.writeHead(302, { location: "/auth/login" });
+  response.end();
+}
+
+async function oidcDiscovery() {
+  if (!settings.oidcIssuer) throw new Error("OIDC issuer is not configured");
+  const response = await fetch(`${settings.oidcIssuer}/.well-known/openid-configuration`, {
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw new Error(`OIDC discovery failed with ${response.status}`);
+  return response.json();
+}
+
+function oidcCallbackUrl() {
+  if (!settings.oidcBaseUrl) throw new Error("OIDC public URL is not configured");
+  return `${settings.oidcBaseUrl}/auth/callback`;
+}
+
+function base64Url(buffer) {
+  return Buffer.from(buffer).toString("base64url");
+}
+
+function loginPage(error = "", csrfToken = "", options = {}) {
+  const local = options.local === true || settings.authMode === "forms";
+  if (local) {
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><style>
+    :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:#2789e8}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 22px;color:#94a3b2;font-size:13px;line-height:1.5}form{display:grid;gap:12px}label{display:grid;gap:6px;color:#b8c5d0;font-size:11px;font-weight:700}input{height:42px;padding:0 12px;border:1px solid #26394a;border-radius:4px;outline:0;background:#09131d;color:#fff;font:inherit}input:focus{border-color:#2789e8;box-shadow:0 0 0 2px #2789e824}button{height:42px;margin-top:4px;border:0;border-radius:4px;background:#2789e8;color:#fff;font-weight:750;cursor:pointer}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><span class="mark">↓</span>ReelFetch</div><h1>${options.backup ? "Emergency local sign in" : "Sign in"}</h1><p>${options.backup ? "Use a local administrator account if the OpenID provider is unavailable." : "Enter your ReelFetch credentials to continue."}</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<form method="post" action="${options.backup ? "/auth/local" : "/auth/login"}"><input type="hidden" name="csrf" value="${escapeHtmlServer(csrfToken)}"><label>Username<input name="username" autocomplete="username" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button type="submit">Sign in</button></form></main></body></html>`;
+  }
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><style>
+  :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:#2789e8}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 24px;color:#94a3b2;font-size:13px;line-height:1.5}a{display:block;padding:12px;border-radius:4px;background:#2789e8;color:#fff;text-align:center;text-decoration:none;font-size:13px;font-weight:700}.backup{margin-top:14px;background:transparent;color:#8fa4b7;font-size:11px}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><span class="mark">↓</span>ReelFetch</div><h1>Sign in</h1><p>Continue with your OpenID Connect provider to access your media library.</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<a href="/auth/login?start=1">Continue with OpenID Connect</a><a class="backup" href="/auth/local">Emergency local sign in</a></main></body></html>`;
+}
+
+async function readForm(request) {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+}
+
+function safeEqualText(left, right) {
+  const leftBuffer = Buffer.from(String(left));
+  const rightBuffer = Buffer.from(String(right));
+  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function loginKey(request) {
+  return request.socket.remoteAddress || "unknown";
+}
+
+function loginRateLimited(request) {
+  const entry = loginFailures.get(loginKey(request));
+  if (!entry || entry.resetAt < Date.now()) return false;
+  return entry.count >= 5;
+}
+
+function recordLoginFailure(request) {
+  const key = loginKey(request);
+  const existing = loginFailures.get(key);
+  const entry = !existing || existing.resetAt < Date.now()
+    ? { count: 0, resetAt: Date.now() + 15 * 60 * 1000 }
+    : existing;
+  entry.count += 1;
+  loginFailures.set(key, entry);
+}
+
+function createSession(user) {
+  const token = base64Url(randomBytes(32));
+  sessions.set(token, { userId: user.id, method: user.source, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
+  return token;
+}
+
+function sessionCookie(token, secure = false) {
+  return `reelfetch_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200${secure ? "; Secure" : ""}`;
+}
+
+function newLoginCsrfCookie(response, options = {}) {
+  const csrfToken = base64Url(randomBytes(24));
+  response.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "set-cookie": `reelfetch_login_csrf=${encodeURIComponent(csrfToken)}; HttpOnly; SameSite=Strict; Path=/auth; Max-Age=600`
+  });
+  response.end(loginPage(options.error || "", csrfToken, options));
+}
+
+async function processLocalLogin(request, response, options = {}) {
+  if (loginRateLimited(request)) {
+    response.writeHead(429, { "content-type": "text/html; charset=utf-8", "retry-after": "900", "cache-control": "no-store" });
+    return response.end(loginPage("Too many failed attempts. Try again in 15 minutes.", "", options));
+  }
+  const form = await readForm(request);
+  const csrfCookie = parseCookies(request).reelfetch_login_csrf || "";
+  const csrfForm = form.get("csrf") || "";
+  if (!csrfCookie || !safeEqualText(csrfCookie, csrfForm)) {
+    response.writeHead(403, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return response.end(loginPage("The sign-in form expired. Reload the page and try again.", "", options));
+  }
+  const user = authenticateLocalUser(form.get("username") || "", form.get("password") || "");
+  if (!user || (options.requireAdmin && user.role !== "admin")) {
+    recordLoginFailure(request);
+    response.writeHead(302, {
+      location: `${options.backup ? "/auth/local" : "/auth/login"}?error=Invalid+username+or+password`,
+      "cache-control": "no-store"
+    });
+    return response.end();
+  }
+  loginFailures.delete(loginKey(request));
+  user.lastLoginAt = new Date().toISOString();
+  await saveUsers();
+  const sessionToken = createSession(user);
+  response.writeHead(302, {
+    location: "/",
+    "set-cookie": [
+      sessionCookie(sessionToken, requestIsSecure(request)),
+      "reelfetch_login_csrf=; HttpOnly; SameSite=Strict; Path=/auth; Max-Age=0"
+    ],
+    "cache-control": "no-store"
+  });
+  response.end();
+}
+
+function requestIsSecure(request) {
+  return request.socket.encrypted === true
+    || String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https";
+}
+
+async function verifyIdToken(idToken, discovery, expectedNonce) {
+  if (!idToken) throw new Error("OIDC provider did not return an ID token");
+  const parts = idToken.split(".");
+  if (parts.length !== 3) throw new Error("OIDC ID token is malformed");
+  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+  const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  const allowedAlgorithms = new Set(["RS256", "ES256", "EdDSA"]);
+  if (!allowedAlgorithms.has(header.alg)) throw new Error(`Unsupported OIDC signing algorithm: ${header.alg}`);
+  if (!discovery.jwks_uri) throw new Error("OIDC provider does not publish signing keys");
+  const jwksResponse = await fetch(discovery.jwks_uri, { signal: AbortSignal.timeout(10000) });
+  if (!jwksResponse.ok) throw new Error("Could not load OIDC signing keys");
+  const jwks = await jwksResponse.json();
+  const jwk = jwks.keys?.find((key) => key.kid === header.kid && (!key.alg || key.alg === header.alg));
+  if (!jwk) throw new Error("OIDC signing key was not found");
+  const key = createPublicKey({ key: jwk, format: "jwk" });
+  const signature = Buffer.from(parts[2], "base64url");
+  const signed = Buffer.from(`${parts[0]}.${parts[1]}`);
+  const algorithm = header.alg === "EdDSA" ? null : "sha256";
+  const keyOptions = header.alg === "ES256" ? { key, dsaEncoding: "ieee-p1363" } : key;
+  if (!verifySignature(algorithm, signed, keyOptions, signature)) throw new Error("OIDC ID token signature is invalid");
+  const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (claims.iss !== settings.oidcIssuer) throw new Error("OIDC issuer does not match");
+  if (!audience.includes(settings.oidcClientId)) throw new Error("OIDC audience does not match");
+  if (!claims.exp || claims.exp * 1000 < Date.now()) throw new Error("OIDC ID token has expired");
+  if (!claims.nonce || !safeEqualText(claims.nonce, expectedNonce)) throw new Error("OIDC nonce does not match");
+  return claims;
+}
+
+function escapeHtmlServer(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+  })[character]);
+}
+
+async function getStorageStats() {
+  await fsp.mkdir(DOWNLOAD_DIR, { recursive: true });
+  const stats = await fsp.statfs(DOWNLOAD_DIR);
+  const totalBytes = Number(stats.blocks) * Number(stats.bsize);
+  const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+  return {
+    path: DOWNLOAD_DIR,
+    totalBytes,
+    freeBytes,
+    usedBytes: Math.max(0, totalBytes - freeBytes),
+    usedPercent: totalBytes ? Math.round(((totalBytes - freeBytes) / totalBytes) * 1000) / 10 : 0
+  };
+}
+
+function visibleLibrary() {
+  return settings.adultContentEnabled ? library : library.filter((item) => !item.isAdult);
+}
+
+function sanitizeName(value) {
+  const cleaned = value
+    .normalize("NFKD")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "")
+    .replace(/\.+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, 150) || "Untitled";
+}
+
+function normalizeMetadataTitle(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\b(?:2160p|1080p|720p|4k|uhd|hdr|sdr|web[- .]?dl|webrip|bluray|brrip|dvdrip|x26[45]|h26[45])\b/gi, " ")
+    .replace(/^\s*\d+\s*:\s*/, "")
+    .replace(/\b(19\d{2}|20\d{2})\b/g, " ")
+    .replace(/[^a-z0-9]+/gi, "")
+    .toLowerCase();
+}
+
+function metadataSearchTitle(item) {
+  return cleanTitle(String(item.title || "")
+    .replace(/\b(?:2160p|1080p|720p|4k|uhd|hdr|sdr|web[- .]?dl|webrip|bluray|brrip|dvdrip|x26[45]|h26[45])\b/gi, " ")
+    .replace(/\s*\((?:19\d{2}|20\d{2})\)\s*/g, " ")
+    .replace(/^\s*\d+\s*:\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim());
+}
+
+function titleSimilarity(left, right) {
+  const a = normalizeMetadataTitle(left);
+  const b = normalizeMetadataTitle(right);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.includes(b) || b.includes(a)) return Math.min(a.length, b.length) / Math.max(a.length, b.length);
+  const bigrams = (value) => {
+    const result = new Map();
+    for (let index = 0; index < value.length - 1; index += 1) {
+      const pair = value.slice(index, index + 2);
+      result.set(pair, (result.get(pair) || 0) + 1);
+    }
+    return result;
+  };
+  const leftPairs = bigrams(a);
+  const rightPairs = bigrams(b);
+  let overlap = 0;
+  for (const [pair, count] of leftPairs) overlap += Math.min(count, rightPairs.get(pair) || 0);
+  return (2 * overlap) / Math.max(1, a.length + b.length - 2);
+}
+
+function metadataConfidence(item, candidate) {
+  const titleScore = titleSimilarity(item.title, candidate.title);
+  const itemYear = Number(item.year) || null;
+  const candidateYear = Number(candidate.year) || null;
+  const yearScore = !itemYear || !candidateYear ? 0.1 : itemYear === candidateYear ? 0.2 : Math.abs(itemYear - candidateYear) === 1 ? 0.08 : -0.2;
+  return Math.max(0, Math.min(1, titleScore * 0.8 + yearScore));
+}
+
+function providerImage(images = [], preferred = "poster") {
+  const image = images.find((candidate) => String(candidate.coverType || candidate.type || "").toLowerCase() === preferred)
+    || images[0];
+  return image?.remoteUrl || image?.url || "";
+}
+
+function normalizeProviderObject(value) {
+  if (Array.isArray(value)) return value.map(normalizeProviderObject);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => [
+    key ? key[0].toLowerCase() + key.slice(1) : key,
+    normalizeProviderObject(child)
+  ]));
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, {
+    headers: { accept: "application/json", "user-agent": "ReelFetch/1.0" },
+    signal: AbortSignal.timeout(SKYHOOK_TIMEOUT)
+  });
+  if (!response.ok) throw new Error(`SkyHook request failed with ${response.status}`);
+  return normalizeProviderObject(await response.json());
+}
+
+function mapMovieMetadata(resource) {
+  return {
+    provider: "radarr-skyhook",
+    tmdbId: resource.tmdbId || null,
+    imdbId: resource.imdbId || null,
+    title: resource.title,
+    originalTitle: resource.originalTitle || resource.title,
+    year: resource.year || null,
+    overview: resource.overview || "",
+    genres: resource.genres || [],
+    poster: providerImage(resource.images),
+    backdrop: providerImage(resource.images, "fanart"),
+    status: resource.status || "",
+    expectedCount: 1
+  };
+}
+
+function mapSeriesMetadata(resource) {
+  const episodes = (resource.episodes || []).map((episode) => ({
+    tvdbId: episode.tvdbId || episode.id || null,
+    seasonNumber: Number(episode.seasonNumber),
+    episodeNumber: Number(episode.episodeNumber),
+    title: episode.title || `Episode ${episode.episodeNumber}`,
+    airDateUtc: episode.airDateUtc || episode.airDate || null,
+    overview: episode.overview || ""
+  }));
+  return {
+    provider: "sonarr-skyhook",
+    tvdbId: resource.tvdbId || null,
+    tmdbId: resource.tmdbId || null,
+    imdbId: resource.imdbId || null,
+    title: resource.title,
+    year: resource.firstAired ? Number(String(resource.firstAired).slice(0, 4)) : null,
+    overview: resource.overview || "",
+    genres: resource.genres || [],
+    poster: providerImage(resource.images),
+    backdrop: providerImage(resource.images, "fanart"),
+    status: resource.status || "",
+    seasons: resource.seasons || [],
+    episodes,
+    expectedCount: episodes.filter((episode) => episode.seasonNumber > 0).length
+  };
+}
+
+function metadataIdentity(type, metadata = {}) {
+  const id = type === "series" ? metadata.tvdbId : metadata.tmdbId;
+  return id ? `${type}:${id}` : null;
+}
+
+function metadataCandidateSummary(type, candidate) {
+  return {
+    key: metadataIdentity(type, candidate.metadata),
+    confidence: candidate.confidence,
+    title: candidate.metadata.title,
+    year: candidate.metadata.year,
+    overview: candidate.metadata.overview || "",
+    poster: candidate.metadata.poster || "",
+    tmdbId: candidate.metadata.tmdbId || null,
+    tvdbId: candidate.metadata.tvdbId || null,
+    imdbId: candidate.metadata.imdbId || null
+  };
+}
+
+async function lookupSkyHook(item, searchQuery = null, limit = 5) {
+  const query = String(searchQuery || metadataSearchTitle(item)).trim().slice(0, 160);
+  if (!query) throw new Error("Enter a title to search");
+  if (item.type === "movie") {
+    const url = new URL("https://api.radarr.video/v1/search");
+    url.searchParams.set("q", query);
+    if (!searchQuery && item.year) url.searchParams.set("year", item.year);
+    const results = await fetchJson(url);
+    const candidates = results.map((resource) => ({
+      resource,
+      metadata: mapMovieMetadata(resource),
+      confidence: metadataConfidence(item, { title: resource.title, year: resource.year })
+    })).sort((left, right) => right.confidence - left.confidence);
+    return { query, candidates: candidates.slice(0, limit), best: candidates[0] || null };
+  }
+  const searchUrl = new URL("https://skyhook.sonarr.tv/v1/tvdb/search/en/");
+  searchUrl.searchParams.set("term", query);
+  const results = await fetchJson(searchUrl);
+  const candidates = results.map((resource) => {
+    const year = resource.firstAired ? Number(String(resource.firstAired).slice(0, 4)) : null;
+    return {
+      resource,
+      metadata: mapSeriesMetadata(resource),
+      confidence: metadataConfidence(item, { title: resource.title, year })
+    };
+  }).sort((left, right) => right.confidence - left.confidence);
+  const best = candidates[0] || null;
+  if (best?.metadata.tvdbId && best.confidence >= 0.72) {
+    const full = await fetchJson(`https://skyhook.sonarr.tv/v1/tvdb/shows/en/${best.metadata.tvdbId}`);
+    best.resource = full;
+    best.metadata = mapSeriesMetadata(full);
+  }
+  return { query, candidates: candidates.slice(0, limit), best };
+}
+
+async function hydrateMetadataCandidate(type, candidate) {
+  if (type !== "series" || !candidate.metadata.tvdbId || candidate.metadata.episodes?.length) return candidate.metadata;
+  const full = await fetchJson(`https://skyhook.sonarr.tv/v1/tvdb/shows/en/${candidate.metadata.tvdbId}`);
+  return mapSeriesMetadata(full);
+}
+
+async function searchMonitoredMetadata(item, query) {
+  const media = library.find((candidate) => candidate.id === item.mediaId);
+  if (!media) throw new Error("The M3U title is no longer available");
+  const result = await lookupSkyHook(media, query, 10);
+  return {
+    query: result.query,
+    items: result.candidates
+      .map((candidate) => metadataCandidateSummary(media.type, candidate))
+      .filter((candidate) => candidate.key)
+  };
+}
+
+async function matchMonitoredMetadata(item, query, key) {
+  const media = library.find((candidate) => candidate.id === item.mediaId);
+  if (!media) throw new Error("The M3U title is no longer available");
+  const result = await lookupSkyHook(media, query, 20);
+  const selected = result.candidates.find((candidate) => metadataIdentity(media.type, candidate.metadata) === key);
+  if (!selected) throw new Error("That metadata result is no longer available. Search again.");
+  item.metadata = await hydrateMetadataCandidate(media.type, selected);
+  item.confidence = selected.confidence;
+  item.metadataState = "matched";
+  item.matchMode = "manual";
+  item.matchQuery = result.query;
+  item.candidates = result.candidates.map((candidate) => metadataCandidateSummary(media.type, candidate));
+  item.lastCheckedAt = new Date().toISOString();
+  item.lastError = null;
+  await saveMonitored();
+  return publicMonitored(item);
+}
+
+async function unmatchMonitoredMetadata(item) {
+  item.metadata = null;
+  item.confidence = null;
+  item.metadataState = "m3u-only";
+  item.matchMode = "unmatched";
+  item.matchQuery = null;
+  item.lastCheckedAt = new Date().toISOString();
+  item.lastError = null;
+  await saveMonitored();
+  return publicMonitored(item);
+}
+
+function availabilityFor(monitoredItem) {
+  const media = library.find((item) => item.id === monitoredItem.mediaId);
+  if (!media) return {
+    availableCount: 0,
+    downloadedCount: 0,
+    expectedCount: monitoredItem.metadata?.expectedCount || 0,
+    missingCount: monitoredItem.metadata?.expectedCount || 0
+  };
+  const downloadedCount = media.items.filter((item) => historyEntryFor(media, item)).length;
+  if (media.type === "movie") return { availableCount: 1, downloadedCount, expectedCount: 1, missingCount: 0 };
+  const available = new Set(media.items.map((episode) => `${episode.season}:${episode.episode}`));
+  const expectedEpisodes = (monitoredItem.metadata?.episodes || []).filter((episode) => episode.seasonNumber > 0);
+  const expectedCount = expectedEpisodes.length || media.episodeCount;
+  const availableCount = expectedEpisodes.length
+    ? expectedEpisodes.filter((episode) => available.has(`${episode.seasonNumber}:${episode.episodeNumber}`)).length
+    : media.episodeCount;
+  return { availableCount, downloadedCount, expectedCount, missingCount: Math.max(0, expectedCount - availableCount) };
+}
+
+function publicMonitored(item) {
+  const media = library.find((candidate) => candidate.id === item.mediaId);
+  const { episodes, seasons, ...metadata } = item.metadata || {};
+  return {
+    ...item,
+    metadata: item.metadata ? metadata : null,
+    servarrAvailable: item.type === "series"
+      ? Boolean(settings.sonarrUrl && settings.sonarrApiKey)
+      : Boolean(settings.radarrUrl && settings.radarrApiKey),
+    sourceAvailable: Boolean(media),
+    availability: availabilityFor(item)
+  };
+}
+
+async function monitorMedia(mediaId, options = {}) {
+  const media = library.find((item) => item.id === mediaId);
+  if (!media) throw new Error("Media item was not found");
+  let item = monitored.find((candidate) => candidate.mediaId === mediaId);
+  if (!item) {
+    item = {
+      id: randomUUID(),
+      mediaId,
+      type: media.type,
+      sourceTitle: media.title,
+      sourceYear: media.year,
+      enabled: true,
+      autoDownload: options.autoDownload === true,
+      metadataState: "m3u-only",
+      matchMode: "auto",
+      matchQuery: null,
+      confidence: null,
+      metadata: null,
+      candidates: [],
+      createdAt: new Date().toISOString(),
+      lastCheckedAt: null,
+      lastError: null
+    };
+    monitored.push(item);
+  }
+  item.enabled = options.enabled !== false;
+  if (typeof options.autoDownload === "boolean") item.autoDownload = options.autoDownload;
+  try {
+    const result = await lookupSkyHook(
+      media,
+      item.matchMode === "manual" ? item.matchQuery : null,
+      item.matchMode === "manual" ? 20 : 5
+    );
+    item.candidates = result.candidates.map((candidate) => metadataCandidateSummary(media.type, candidate));
+    const pinnedKey = item.matchMode === "manual" ? metadataIdentity(media.type, item.metadata) : null;
+    const pinnedCandidate = pinnedKey
+      ? result.candidates.find((candidate) => metadataIdentity(media.type, candidate.metadata) === pinnedKey)
+      : null;
+    if (item.matchMode === "unmatched") {
+      item.metadata = null;
+      item.confidence = null;
+      item.metadataState = "m3u-only";
+      item.lastError = null;
+    } else if (item.matchMode === "manual") {
+      if (pinnedCandidate) {
+        item.metadata = await hydrateMetadataCandidate(media.type, pinnedCandidate);
+        item.confidence = pinnedCandidate.confidence;
+        item.metadataState = "matched";
+        item.lastError = null;
+      } else {
+        item.metadataState = item.metadata ? "cached" : "provider-unavailable";
+        item.lastError = "The pinned metadata result could not be refreshed";
+      }
+    } else if (result.best && result.best.confidence >= 0.72) {
+      item.metadata = result.best.metadata;
+      item.confidence = result.best.confidence;
+      item.metadataState = "matched";
+      item.matchMode = "auto";
+      item.lastError = null;
+    } else {
+      item.confidence = result.best?.confidence || null;
+      item.metadataState = result.best ? "needs-review" : "m3u-only";
+    }
+  } catch (error) {
+    item.lastError = error.message;
+    item.metadataState = item.metadata ? "cached" : "provider-unavailable";
+  }
+  item.lastCheckedAt = new Date().toISOString();
+  await saveMonitored();
+  return publicMonitored(item);
+}
+
+function inferExtension(mediaUrl) {
+  try {
+    const extension = path.extname(new URL(mediaUrl).pathname);
+    if (/^\.[a-z0-9]{2,5}$/i.test(extension)) return extension;
+  } catch {}
+  return ".ts";
+}
+
+function resolveDownloadPath(configuredPath) {
+  return path.resolve(__dirname, configuredPath);
+}
+
+function downloadRootForType(type) {
+  return resolveDownloadPath(type === "movie" ? settings.movieDownloadPath : settings.seriesDownloadPath);
+}
+
+function targetFor(job) {
+  const item = job.item;
+  if (job.type === "movie") {
+    return path.join(downloadRootForType("movie"), `${sanitizeName(item.title)}${inferExtension(item.url)}`);
+  }
+  const season = String(item.season || 0).padStart(2, "0");
+  const episode = String(item.episode || 0).padStart(2, "0");
+  const filename = `S${season}E${episode} - ${sanitizeName(item.title)}${inferExtension(item.url)}`;
+  return path.join(downloadRootForType("series"), sanitizeName(job.parentTitle), `Season ${season}`, filename);
+}
+
+function downloadKey(media, item) {
+  const title = normalizeMetadataTitle(media.title || item.title);
+  if (media.type === "series") {
+    return `series|${title}|s${Number(item.season) || 0}e${Number(item.episode) || 0}`;
+  }
+  return `movie|${title}|${Number(media.year) || extractYear(item.title) || 0}`;
+}
+
+function historyEntryFor(media, item) {
+  const key = downloadKey(media, item);
+  return downloadHistory.find((entry) => entry.key === key) || null;
+}
+
+async function recordCompletedDownload(media, item, details = {}) {
+  const key = downloadKey(media, item);
+  const existing = downloadHistory.find((entry) => entry.key === key);
+  const record = {
+    key,
+    mediaId: media.id,
+    sourceItemId: item.id,
+    type: media.type,
+    title: media.title,
+    year: media.year || null,
+    season: item.season || null,
+    episode: item.episode || null,
+    completedAt: details.completedAt || new Date().toISOString(),
+    destination: details.destination || null,
+    totalBytes: details.totalBytes || null,
+    source: details.source || "reelfetch"
+  };
+  if (existing) Object.assign(existing, record);
+  else downloadHistory.push(record);
+  if (downloadHistory.length > MAX_DOWNLOAD_HISTORY) {
+    downloadHistory.sort((left, right) => new Date(left.completedAt) - new Date(right.completedAt));
+    downloadHistory = downloadHistory.slice(-MAX_DOWNLOAD_HISTORY);
+  }
+  store.upsertDownloadHistory(record);
+  store.pruneDownloadHistory(MAX_DOWNLOAD_HISTORY);
+  return record;
+}
+
+function publicJob(job) {
+  const { item, ...rest } = job;
+  return { ...rest, mediaTitle: item.title, season: item.season, episode: item.episode };
+}
+
+function queueSnapshot() {
+  return queue.map(publicJob);
+}
+
+function queueJobExpired(job, now = Date.now(), retentionHours = settings.queueRetentionHours) {
+  if (["queued", "downloading"].includes(job.status)) return false;
+  const finishedAt = job.completedAt || job.finishedAt || job.createdAt;
+  return now - new Date(finishedAt).getTime() >= retentionHours * 60 * 60 * 1000;
+}
+
+function cleanupFinishedQueue(now = Date.now()) {
+  let changed = false;
+  for (let index = queue.length - 1; index >= 0; index -= 1) {
+    const job = queue[index];
+    if (!queueJobExpired(job, now)) continue;
+    queue.splice(index, 1);
+    store.deleteQueueJob(job.id);
+    changed = true;
+  }
+  if (changed) sendQueue();
+  return changed;
+}
+
+function publicMedia(item, includeItems = false) {
+  const monitoredItem = monitored.find((candidate) => candidate.mediaId === item.id);
+  const summary = {
+    id: item.id,
+    type: item.type,
+    title: item.title,
+    displayTitle: item.displayTitle,
+    group: item.group,
+    genres: item.genres,
+    logo: item.logo,
+    year: item.year,
+    seasons: item.seasons || [],
+    episodeCount: item.episodeCount || null,
+    monitored: Boolean(monitoredItem?.enabled),
+    metadataState: monitoredItem?.metadataState || null
+  };
+  if (includeItems) summary.items = item.items;
+  return summary;
+}
+
+function broadcast(event, payload) {
+  const message = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const response of clients) response.write(message);
+}
+
+function sendQueue() {
+  broadcast("queue", queueSnapshot());
+}
+
+async function downloadJob(job) {
+  job.status = "downloading";
+  job.startedAt = new Date().toISOString();
+  job.error = null;
+  persistQueueJob(job);
+  sendQueue();
+  const target = targetFor(job);
+  job.destination = path.relative(downloadRootForType(job.type), target);
+  const partial = `${target}.part`;
+  const controller = new AbortController();
+  downloadControllers.set(job.id, controller);
+  try {
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    const response = await fetch(job.item.url, {
+      headers: { "user-agent": "ReelFetch/1.0" },
+      signal: AbortSignal.any([AbortSignal.timeout(4 * 60 * 60 * 1000), controller.signal])
+    });
+    if (!response.ok || !response.body) throw new Error(`Download failed with ${response.status}`);
+    job.totalBytes = Number(response.headers.get("content-length")) || null;
+    const output = fs.createWriteStream(partial);
+    const reader = response.body.getReader();
+    let lastUpdate = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (job.cancelRequested) {
+        await reader.cancel();
+        throw new Error("Cancelled");
+      }
+      if (!output.write(Buffer.from(value))) await new Promise((resolve) => output.once("drain", resolve));
+      job.downloadedBytes += value.byteLength;
+      const now = Date.now();
+      if (now - lastUpdate > 750) {
+        const elapsed = Math.max(1, (now - new Date(job.startedAt).getTime()) / 1000);
+        job.speed = Math.round(job.downloadedBytes / elapsed);
+        sendQueue();
+        if (!job.lastPersistedAt || now - job.lastPersistedAt > 5000) {
+          job.lastPersistedAt = now;
+          persistQueueJob(job);
+        }
+        lastUpdate = now;
+      }
+    }
+    await new Promise((resolve, reject) => output.end((error) => error ? reject(error) : resolve()));
+    if (job.force) await fsp.rm(target, { force: true });
+    await fsp.rename(partial, target);
+    job.status = "completed";
+    job.completedAt = new Date().toISOString();
+    job.speed = 0;
+    const media = library.find((item) => item.id === job.mediaId) || {
+      id: job.mediaId,
+      type: job.type,
+      title: job.parentTitle,
+      year: extractYear(job.parentTitle)
+    };
+    try {
+      await recordCompletedDownload(media, job.item, {
+        completedAt: job.completedAt,
+        destination: job.destination,
+        totalBytes: job.totalBytes
+      });
+    } catch (historyError) {
+      job.historyError = historyError.message;
+      console.error("Could not persist completed download history:", historyError);
+    }
+  } catch (error) {
+    await fsp.rm(partial, { force: true }).catch(() => {});
+    if (shuttingDown) {
+      job.status = "queued";
+      job.startedAt = null;
+      job.downloadedBytes = 0;
+      job.speed = 0;
+      job.recoveryNote = "Requeued during ReelFetch shutdown";
+    } else {
+      job.status = job.cancelRequested ? "cancelled" : "failed";
+      job.error = error.message;
+      job.finishedAt = new Date().toISOString();
+    }
+  } finally {
+    downloadControllers.delete(job.id);
+    delete job.lastPersistedAt;
+    persistQueueJob(job);
+    sendQueue();
+    if (!shuttingDown) processQueue();
+  }
+}
+
+function processQueue() {
+  if (shuttingDown) return;
+  const active = queue.filter((job) => job.status === "downloading").length;
+  const available = MAX_CONCURRENT - active;
+  if (available <= 0) return;
+  queue.filter((job) => job.status === "queued").slice(0, available).forEach((job) => {
+    const task = downloadJob(job);
+    activeDownloads.add(task);
+    task.then(
+      () => activeDownloads.delete(task),
+      () => activeDownloads.delete(task)
+    );
+  });
+}
+
+function selectQueueItems(media, { seasonNumbers = [], episodeIds = [] } = {}) {
+  if (media.type !== "series") return media.items;
+  if (episodeIds.length) {
+    const selected = new Set(episodeIds);
+    return media.items.filter((item) => selected.has(item.id));
+  }
+  if (seasonNumbers.length) {
+    const selected = new Set(seasonNumbers);
+    return media.items.filter((item) => selected.has(item.season));
+  }
+  return media.items;
+}
+
+function shouldQueueDownload({ force = false, active = false, completed = false, existing = false } = {}) {
+  return !active && (force || (!completed && !existing));
+}
+
+function hasActiveQueueItem(media, item) {
+  return queue.some((job) => job.mediaId === media.id
+    && job.item.id === item.id
+    && ["queued", "downloading"].includes(job.status));
+}
+
+async function hasExistingDownload(media, item) {
+  if (historyEntryFor(media, item)) return { completed: true, existing: false };
+  const target = targetFor({ type: media.type, parentTitle: media.title, item });
+  try {
+    await fsp.access(target);
+  } catch {
+    return { completed: false, existing: false };
+  }
+  try {
+    await recordCompletedDownload(media, item, {
+      destination: path.relative(downloadRootForType(media.type), target),
+      source: "existing-file"
+    });
+  } catch (historyError) {
+    console.error("Could not persist existing-file download history:", historyError);
+  }
+  return { completed: false, existing: true };
+}
+
+async function addToQueue(mediaId, selection = {}) {
+  const media = library.find((item) => item.id === mediaId);
+  if (!media) throw new Error("Media item was not found");
+  if (media.isAdult && !settings.adultContentEnabled) throw new Error("Adult content is disabled in Settings");
+  const selected = selectQueueItems(media, selection);
+  if (!selected.length) throw new Error("Select at least one episode");
+  const force = selection.force === true;
+  const wanted = [];
+  for (const item of selected) {
+    const active = hasActiveQueueItem(media, item);
+    const status = force ? { completed: false, existing: false } : await hasExistingDownload(media, item);
+    if (shouldQueueDownload({ force, active, ...status })) wanted.push(item);
+  }
+  if (!wanted.length) {
+    throw new Error(force
+      ? "The selected item is already queued or downloading"
+      : "The selected item was already downloaded. Enable override to download it again.");
+  }
+  const jobs = wanted.map((item) => ({
+    id: randomUUID(),
+    mediaId: media.id,
+    parentTitle: media.title,
+    type: media.type,
+    item,
+    status: "queued",
+    downloadedBytes: 0,
+    totalBytes: null,
+    speed: 0,
+    force,
+    createdAt: new Date().toISOString()
+  }));
+  queue.push(...jobs);
+  jobs.forEach(persistQueueJob);
+  sendQueue();
+  processQueue();
+  return jobs.map(publicJob);
+}
+
+async function existingOrQueued(media, item) {
+  if (hasActiveQueueItem(media, item)) return true;
+  const status = await hasExistingDownload(media, item);
+  return status.completed || status.existing;
+}
+
+function normalizeServarrUrl(value) {
+  if (!value) return "";
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Servarr URL must use HTTP or HTTPS");
+  return url.toString().replace(/\/+$/, "");
+}
+
+async function servarrRequest(type, pathname) {
+  const isSeries = type === "series";
+  const baseUrl = isSeries ? settings.sonarrUrl : settings.radarrUrl;
+  const apiKey = isSeries ? settings.sonarrApiKey : settings.radarrApiKey;
+  const label = isSeries ? "Sonarr" : "Radarr";
+  if (!baseUrl || !apiKey) throw new Error(`${label} is not configured in Settings`);
+  const response = await fetch(`${normalizeServarrUrl(baseUrl)}${pathname}`, {
+    headers: { accept: "application/json", "x-api-key": apiKey },
+    signal: AbortSignal.timeout(SERVARR_TIMEOUT)
+  });
+  if (!response.ok) throw new Error(`${label} request failed with ${response.status}`);
+  return response.json();
+}
+
+function sonarrWantedEpisodes(episodes, now = Date.now()) {
+  return episodes.filter((episode) => episode.monitored === true
+    && episode.hasFile !== true
+    && Number(episode.seasonNumber) > 0
+    && (!episode.airDateUtc || new Date(episode.airDateUtc).getTime() <= now))
+    .map((episode) => `${Number(episode.seasonNumber)}:${Number(episode.episodeNumber)}`);
+}
+
+async function servarrWantedFor(monitoredItem) {
+  if (!monitoredItem.metadata) throw new Error("Pin a metadata match before enabling Servarr wanted sync");
+  if (monitoredItem.type === "series") {
+    const allSeries = await servarrRequest("series", "/api/v3/series");
+    const series = allSeries.find((candidate) => Number(candidate.tvdbId) === Number(monitoredItem.metadata.tvdbId));
+    if (!series) throw new Error("This TVDB series was not found in Sonarr");
+    if (series.monitored !== true) return { provider: "sonarr", linked: true, wanted: new Set(), status: "not-monitored" };
+    const episodes = await servarrRequest("series", `/api/v3/episode?seriesId=${encodeURIComponent(series.id)}&includeImages=false`);
+    return { provider: "sonarr", linked: true, wanted: new Set(sonarrWantedEpisodes(episodes)), status: "linked" };
+  }
+  const movies = await servarrRequest("movie", "/api/v3/movie");
+  const movie = movies.find((candidate) => Number(candidate.tmdbId) === Number(monitoredItem.metadata.tmdbId));
+  if (!movie) throw new Error("This TMDB movie was not found in Radarr");
+  const wanted = movie.monitored === true && movie.hasFile !== true && movie.isAvailable !== false;
+  return { provider: "radarr", linked: true, wanted: new Set(wanted ? ["movie"] : []), status: movie.monitored ? "linked" : "not-monitored" };
+}
+
+async function monitoredCandidates(monitoredItem, media) {
+  if (!monitoredItem.servarrSync) return monitoredItem.autoDownload ? media.items : [];
+  const servarr = await servarrWantedFor(monitoredItem);
+  monitoredItem.servarrStatus = servarr.status;
+  monitoredItem.servarrLastCheckedAt = new Date().toISOString();
+  monitoredItem.servarrLastError = null;
+  if (media.type === "movie") return servarr.wanted.has("movie") ? media.items : [];
+  return media.items.filter((item) => servarr.wanted.has(`${Number(item.season)}:${Number(item.episode)}`));
+}
+
+async function reconcileMonitoredDownloads() {
+  let monitoredChanged = false;
+  for (const monitoredItem of monitored.filter((item) => item.enabled && (item.autoDownload || item.servarrSync))) {
+    const media = library.find((item) => item.id === monitoredItem.mediaId);
+    if (!media || (media.isAdult && !settings.adultContentEnabled)) continue;
+    let candidates = [];
+    try {
+      candidates = await monitoredCandidates(monitoredItem, media);
+      if (monitoredItem.servarrSync) monitoredChanged = true;
+    } catch (error) {
+      monitoredItem.servarrStatus = "error";
+      monitoredItem.servarrLastCheckedAt = new Date().toISOString();
+      monitoredItem.servarrLastError = error.message;
+      monitoredChanged = true;
+      continue;
+    }
+    const missing = [];
+    for (const item of candidates) {
+      if (!(await existingOrQueued(media, item))) missing.push(item);
+    }
+    if (!missing.length) continue;
+    const jobs = missing.map((item) => ({
+      id: randomUUID(),
+      mediaId: media.id,
+      parentTitle: media.title,
+      type: media.type,
+      item,
+      status: "queued",
+      downloadedBytes: 0,
+      totalBytes: null,
+      speed: 0,
+      createdAt: new Date().toISOString(),
+      automated: true
+    }));
+    queue.push(...jobs);
+    jobs.forEach(persistQueueJob);
+  }
+  if (monitoredChanged) await saveMonitored();
+  if (queue.some((job) => job.status === "queued")) {
+    sendQueue();
+    processQueue();
+  }
+}
+
+async function scheduledLibraryRefresh() {
+  if (shuttingDown || !settings.playlistUrl) return;
+  try {
+    await refreshLibrary();
+  } catch (error) {
+    libraryMeta.error = error.message;
+    broadcast("library", libraryMeta);
+    console.error("Scheduled library refresh failed:", error.message);
+  }
+}
+
+function scheduleMonitoring() {
+  if (monitorTimer) clearInterval(monitorTimer);
+  monitorTimer = null;
+  if (!settings.playlistUrl || shuttingDown) return;
+  monitorTimer = setInterval(scheduledLibraryRefresh, settings.monitorIntervalMinutes * 60 * 1000);
+  monitorTimer.unref();
+}
+
+function json(response, status, body) {
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  response.end(JSON.stringify(body));
+}
+
+async function readJson(request) {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  if (!chunks.length) return {};
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+async function serveStatic(requestPath, response) {
+  const requested = requestPath === "/" ? "index.html" : requestPath.replace(/^\/+/, "");
+  const file = path.resolve(PUBLIC_DIR, requested);
+  if (!file.startsWith(PUBLIC_DIR)) return json(response, 403, { error: "Forbidden" });
+  try {
+    const data = await fsp.readFile(file);
+    const type = {
+      ".html": "text/html; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".svg": "image/svg+xml"
+    }[path.extname(file)] || "application/octet-stream";
+    response.writeHead(200, { "content-type": type, "cache-control": "no-cache" });
+    response.end(data);
+  } catch {
+    json(response, 404, { error: "Not found" });
+  }
+}
+
+const server = http.createServer(async (request, response) => {
+  const parsed = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+  try {
+    if (request.method === "GET" && parsed.pathname === "/api/auth/status") {
+      const basic = settings.authMode === "basic" ? basicUser(request) : null;
+      const session = settings.authMode === "forms" || settings.authMode === "oidc" ? authenticatedSession(request) : null;
+      const currentUser = settings.authMode === "none"
+        ? { id: "anonymous-admin", username: "anonymous", displayName: "Anonymous", role: "admin", source: "none" }
+        : basic || session?.user || null;
+      return json(response, 200, {
+        mode: settings.authMode,
+        authenticated: Boolean(currentUser),
+        user: currentUser ? publicUser(currentUser) : null
+      });
+    }
+    if (request.method === "GET" && parsed.pathname === "/auth/login") {
+      if (settings.authMode === "none" || settings.authMode === "basic") {
+        response.writeHead(302, { location: "/" });
+        return response.end();
+      }
+      if (settings.authMode === "forms") {
+        if (authenticatedSession(request)) {
+          response.writeHead(302, { location: "/" });
+          return response.end();
+        }
+        return newLoginCsrfCookie(response, { error: parsed.searchParams.get("error") || "" });
+      }
+      if (parsed.searchParams.get("error") || (!settings.oidcForceLogin && parsed.searchParams.get("start") !== "1")) {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        return response.end(loginPage(parsed.searchParams.get("error") || ""));
+      }
+      const discovery = await oidcDiscovery();
+      const state = base64Url(randomBytes(24));
+      const nonce = base64Url(randomBytes(24));
+      const verifier = base64Url(randomBytes(48));
+      const challenge = base64Url(createHash("sha256").update(verifier).digest());
+      oidcFlows.set(state, { verifier, nonce, expiresAt: Date.now() + 10 * 60 * 1000 });
+      const authorizationUrl = new URL(discovery.authorization_endpoint);
+      authorizationUrl.search = new URLSearchParams({
+        response_type: "code",
+        client_id: settings.oidcClientId,
+        redirect_uri: oidcCallbackUrl(),
+        scope: "openid profile email",
+        state,
+        nonce,
+        code_challenge: challenge,
+        code_challenge_method: "S256"
+      }).toString();
+      response.writeHead(302, { location: authorizationUrl.toString(), "cache-control": "no-store" });
+      return response.end();
+    }
+    if (request.method === "POST" && parsed.pathname === "/auth/login") {
+      if (settings.authMode !== "forms") return json(response, 400, { error: "Forms authentication is not enabled" });
+      return processLocalLogin(request, response);
+    }
+    if (request.method === "GET" && parsed.pathname === "/auth/local") {
+      if (settings.authMode !== "oidc") {
+        response.writeHead(302, { location: settings.authMode === "forms" ? "/auth/login" : "/" });
+        return response.end();
+      }
+      return newLoginCsrfCookie(response, {
+        backup: true,
+        local: true,
+        requireAdmin: true,
+        error: parsed.searchParams.get("error") || ""
+      });
+    }
+    if (request.method === "POST" && parsed.pathname === "/auth/local") {
+      if (settings.authMode !== "oidc") return json(response, 400, { error: "OIDC backup login is not enabled" });
+      return processLocalLogin(request, response, { backup: true, local: true, requireAdmin: true });
+    }
+    if (request.method === "GET" && parsed.pathname === "/auth/callback") {
+      if (settings.authMode !== "oidc") return json(response, 400, { error: "OpenID Connect is not enabled" });
+      const state = parsed.searchParams.get("state");
+      const code = parsed.searchParams.get("code");
+      const flow = state ? oidcFlows.get(state) : null;
+      if (!code || !flow || flow.expiresAt < Date.now()) {
+        if (state) oidcFlows.delete(state);
+        response.writeHead(302, { location: "/auth/login?error=The+sign-in+request+expired" });
+        return response.end();
+      }
+      oidcFlows.delete(state);
+      const discovery = await oidcDiscovery();
+      const tokenResponse = await fetch(discovery.token_endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: oidcCallbackUrl(),
+          client_id: settings.oidcClientId,
+          client_secret: settings.oidcClientSecret,
+          code_verifier: flow.verifier
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      const tokens = await tokenResponse.json();
+      if (!tokenResponse.ok || !tokens.access_token) throw new Error(tokens.error_description || "OIDC token exchange failed");
+      const idClaims = await verifyIdToken(tokens.id_token, discovery, flow.nonce);
+      if (!discovery.userinfo_endpoint) throw new Error("OIDC provider does not publish a user-info endpoint");
+      const userResponse = await fetch(discovery.userinfo_endpoint, {
+        headers: { authorization: `Bearer ${tokens.access_token}`, accept: "application/json" },
+        signal: AbortSignal.timeout(10000)
+      });
+      const user = await userResponse.json();
+      if (!userResponse.ok || !user.sub || user.sub !== idClaims.sub) throw new Error("OIDC user verification failed");
+      const oidcUser = await provisionOidcUser({ ...idClaims, ...user });
+      const sessionToken = createSession(oidcUser);
+      response.writeHead(302, {
+        location: "/",
+        "set-cookie": sessionCookie(sessionToken, settings.oidcBaseUrl.startsWith("https://")),
+        "cache-control": "no-store"
+      });
+      return response.end();
+    }
+    if (request.method === "GET" && parsed.pathname === "/auth/logout") {
+      const token = parseCookies(request).reelfetch_session;
+      if (token) sessions.delete(token);
+      response.writeHead(302, {
+        location: settings.authMode === "oidc" || settings.authMode === "forms" ? "/auth/login" : "/",
+        "set-cookie": "reelfetch_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        "cache-control": "no-store"
+      });
+      return response.end();
+    }
+
+    const auth = authenticationResult(request, parsed.pathname);
+    if (!auth.ok) return unauthorized(request, response, auth.mode);
+    const currentUser = auth.user;
+
+    if ((parsed.pathname === "/api/settings" || parsed.pathname.startsWith("/api/users"))
+      && currentUser?.role !== "admin") {
+      return json(response, 403, { error: "Administrator access required" });
+    }
+
+    if (request.method === "GET" && parsed.pathname === "/api/health") {
+      return json(response, 200, {
+        ok: !shuttingDown,
+        sourceConfigured: Boolean(settings.playlistUrl),
+        monitorIntervalMinutes: settings.monitorIntervalMinutes,
+        queuedJobs: queue.filter((job) => job.status === "queued").length,
+        activeJobs: queue.filter((job) => job.status === "downloading").length,
+        ...libraryMeta
+      });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/storage") {
+      return json(response, 200, await getStorageStats());
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/settings") {
+      const localAdmin = users.find((user) => user.source === "local" && user.role === "admin" && user.enabled !== false);
+      return json(response, 200, {
+        playlistConfigured: Boolean(settings.playlistUrl),
+        movieDownloadPath: settings.movieDownloadPath,
+        seriesDownloadPath: settings.seriesDownloadPath,
+        adultContentEnabled: settings.adultContentEnabled,
+        authMode: settings.authMode,
+        basicUsername: settings.basicUsername || localAdmin?.username || "",
+        basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
+        oidcIssuer: settings.oidcIssuer,
+        oidcClientId: settings.oidcClientId,
+        oidcClientSecretConfigured: Boolean(settings.oidcClientSecret),
+        oidcBaseUrl: settings.oidcBaseUrl,
+        oidcForceLogin: settings.oidcForceLogin,
+        oidcGroupsClaim: settings.oidcGroupsClaim,
+        oidcAdminGroup: settings.oidcAdminGroup,
+        oidcUserGroup: settings.oidcUserGroup,
+        oidcUnmatchedRole: settings.oidcUnmatchedRole,
+        sonarrUrl: settings.sonarrUrl,
+        sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
+        radarrUrl: settings.radarrUrl,
+        radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
+        queueRetentionHours: settings.queueRetentionHours,
+        monitorIntervalMinutes: settings.monitorIntervalMinutes
+      });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/users") {
+      return json(response, 200, { items: users.map(publicUser) });
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/users") {
+      const body = await readJson(request);
+      const username = typeof body.username === "string" ? body.username.trim() : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      const role = USER_ROLES.has(body.role) ? body.role : "user";
+      if (!username || !password) return json(response, 400, { error: "Username and password are required" });
+      if (users.some((user) => user.source === "local" && user.username.toLowerCase() === username.toLowerCase())) {
+        return json(response, 409, { error: "A local user with that username already exists" });
+      }
+      const user = {
+        id: randomUUID(),
+        source: "local",
+        username,
+        displayName: typeof body.displayName === "string" && body.displayName.trim() ? body.displayName.trim() : username,
+        passwordHash: hashPassword(password),
+        role,
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        lastLoginAt: null
+      };
+      users.push(user);
+      await saveUsers();
+      return json(response, 201, { item: publicUser(user) });
+    }
+    if (request.method === "PUT" && parsed.pathname.startsWith("/api/users/")) {
+      const id = decodeURIComponent(parsed.pathname.slice("/api/users/".length));
+      const user = users.find((candidate) => candidate.id === id);
+      if (!user) return json(response, 404, { error: "User not found" });
+      const body = await readJson(request);
+      const nextRole = USER_ROLES.has(body.role) ? body.role : user.role;
+      const nextEnabled = typeof body.enabled === "boolean" ? body.enabled : user.enabled !== false;
+      if (user.role === "admin" && user.enabled !== false && (nextRole !== "admin" || !nextEnabled) && enabledAdminCount(user.id) === 0) {
+        return json(response, 400, { error: "At least one enabled administrator is required" });
+      }
+      user.role = nextRole;
+      user.enabled = nextEnabled;
+      if (typeof body.displayName === "string" && body.displayName.trim()) user.displayName = body.displayName.trim();
+      if (user.source === "local" && typeof body.password === "string" && body.password) user.passwordHash = hashPassword(body.password);
+      await saveUsers();
+      return json(response, 200, { item: publicUser(user) });
+    }
+    if (request.method === "PUT" && parsed.pathname === "/api/settings") {
+      const body = await readJson(request);
+      const replacementUrl = typeof body.playlistUrl === "string" ? body.playlistUrl.trim() : "";
+      const movieDownloadPath = typeof body.movieDownloadPath === "string" && body.movieDownloadPath.trim()
+        ? body.movieDownloadPath.trim()
+        : settings.movieDownloadPath;
+      const seriesDownloadPath = typeof body.seriesDownloadPath === "string" && body.seriesDownloadPath.trim()
+        ? body.seriesDownloadPath.trim()
+        : settings.seriesDownloadPath;
+      const sourceChanged = Boolean(replacementUrl) && replacementUrl !== settings.playlistUrl;
+      const authMode = AUTH_MODES.has(body.authMode) ? body.authMode : settings.authMode;
+      const basicUsername = typeof body.basicUsername === "string" ? body.basicUsername.trim() : settings.basicUsername;
+      const newBasicPassword = typeof body.basicPassword === "string" ? body.basicPassword : "";
+      const basicPasswordHash = newBasicPassword ? hashPassword(newBasicPassword) : settings.basicPasswordHash;
+      const oidcIssuer = typeof body.oidcIssuer === "string" ? body.oidcIssuer.trim() : settings.oidcIssuer;
+      const oidcClientId = typeof body.oidcClientId === "string" ? body.oidcClientId.trim() : settings.oidcClientId;
+      const newOidcSecret = typeof body.oidcClientSecret === "string" ? body.oidcClientSecret : "";
+      const oidcClientSecret = newOidcSecret || settings.oidcClientSecret;
+      const oidcBaseUrl = typeof body.oidcBaseUrl === "string" ? body.oidcBaseUrl.trim() : settings.oidcBaseUrl;
+      const oidcForceLogin = body.oidcForceLogin !== false;
+      const oidcGroupsClaim = typeof body.oidcGroupsClaim === "string" && body.oidcGroupsClaim.trim()
+        ? body.oidcGroupsClaim.trim()
+        : settings.oidcGroupsClaim;
+      const oidcAdminGroup = typeof body.oidcAdminGroup === "string" ? body.oidcAdminGroup.trim() : settings.oidcAdminGroup;
+      const oidcUserGroup = typeof body.oidcUserGroup === "string" ? body.oidcUserGroup.trim() : settings.oidcUserGroup;
+      const oidcUnmatchedRole = OIDC_UNMATCHED_ROLES.has(body.oidcUnmatchedRole)
+        ? body.oidcUnmatchedRole
+        : settings.oidcUnmatchedRole;
+      const sonarrUrl = typeof body.sonarrUrl === "string" ? body.sonarrUrl.trim() : settings.sonarrUrl;
+      const sonarrApiKey = typeof body.sonarrApiKey === "string" && body.sonarrApiKey ? body.sonarrApiKey : settings.sonarrApiKey;
+      const radarrUrl = typeof body.radarrUrl === "string" ? body.radarrUrl.trim() : settings.radarrUrl;
+      const radarrApiKey = typeof body.radarrApiKey === "string" && body.radarrApiKey ? body.radarrApiKey : settings.radarrApiKey;
+      const queueRetentionHours = Number.isFinite(Number(body.queueRetentionHours))
+        ? Math.max(1, Math.min(720, Number(body.queueRetentionHours)))
+        : settings.queueRetentionHours;
+      const monitorIntervalMinutes = monitorInterval(body.monitorIntervalMinutes, settings.monitorIntervalMinutes);
+      if (sonarrUrl) normalizeServarrUrl(sonarrUrl);
+      if (radarrUrl) normalizeServarrUrl(radarrUrl);
+      const hasLocalAdmin = users.some((user) => user.source === "local" && user.role === "admin" && user.enabled !== false && user.passwordHash);
+      const hasProspectiveLocalAdmin = Boolean(basicUsername && basicPasswordHash);
+      if ((authMode === "basic" || authMode === "forms") && !hasLocalAdmin && !hasProspectiveLocalAdmin) {
+        return json(response, 400, { error: `${authMode === "forms" ? "Forms" : "Basic"} authentication requires a username and password` });
+      }
+      if (authMode === "oidc" && (!oidcIssuer || !oidcClientId || !oidcClientSecret || !oidcBaseUrl)) {
+        return json(response, 400, { error: "OpenID Connect requires issuer, client ID, client secret, and public ReelFetch URL" });
+      }
+      if (authMode === "oidc" && !hasLocalAdmin && !hasProspectiveLocalAdmin) {
+        return json(response, 400, { error: "OpenID Connect requires an enabled local administrator for the emergency /auth/local login" });
+      }
+      await Promise.all([
+        fsp.mkdir(resolveDownloadPath(movieDownloadPath), { recursive: true }),
+        fsp.mkdir(resolveDownloadPath(seriesDownloadPath), { recursive: true })
+      ]);
+      await saveSettings({
+        playlistUrl: replacementUrl || settings.playlistUrl,
+        movieDownloadPath,
+        seriesDownloadPath,
+        adultContentEnabled: body.adultContentEnabled,
+        authMode,
+        basicUsername,
+        basicPasswordHash,
+        oidcIssuer,
+        oidcClientId,
+        oidcClientSecret,
+        oidcBaseUrl,
+        oidcForceLogin,
+        oidcGroupsClaim,
+        oidcAdminGroup,
+        oidcUserGroup,
+        oidcUnmatchedRole,
+        sonarrUrl,
+        sonarrApiKey,
+        radarrUrl,
+        radarrApiKey,
+        queueRetentionHours,
+        monitorIntervalMinutes
+      });
+      scheduleMonitoring();
+      if (basicUsername && basicPasswordHash) await ensureLocalAdmin(basicUsername, basicPasswordHash);
+      sessions.clear();
+      oidcFlows.clear();
+      if (sourceChanged) {
+        library = [];
+        libraryMeta.refreshedAt = null;
+      }
+      const localAdmin = users.find((user) => user.source === "local" && user.role === "admin" && user.enabled !== false);
+      return json(response, 200, {
+        playlistConfigured: Boolean(settings.playlistUrl),
+        movieDownloadPath: settings.movieDownloadPath,
+        seriesDownloadPath: settings.seriesDownloadPath,
+        adultContentEnabled: settings.adultContentEnabled,
+        authMode: settings.authMode,
+        basicUsername: settings.basicUsername || localAdmin?.username || "",
+        basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
+        oidcIssuer: settings.oidcIssuer,
+        oidcClientId: settings.oidcClientId,
+        oidcClientSecretConfigured: Boolean(settings.oidcClientSecret),
+        oidcBaseUrl: settings.oidcBaseUrl,
+        oidcForceLogin: settings.oidcForceLogin,
+        oidcGroupsClaim: settings.oidcGroupsClaim,
+        oidcAdminGroup: settings.oidcAdminGroup,
+        oidcUserGroup: settings.oidcUserGroup,
+        oidcUnmatchedRole: settings.oidcUnmatchedRole,
+        sonarrUrl: settings.sonarrUrl,
+        sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
+        radarrUrl: settings.radarrUrl,
+        radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
+        queueRetentionHours: settings.queueRetentionHours,
+        monitorIntervalMinutes: settings.monitorIntervalMinutes,
+        sourceChanged
+      });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/monitored") {
+      return json(response, 200, { items: monitored.map(publicMonitored) });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/download-history") {
+      return json(response, 200, { items: downloadHistory.slice().reverse() });
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/monitored") {
+      const body = await readJson(request);
+      const item = await monitorMedia(body.mediaId, { autoDownload: body.autoDownload === true });
+      return json(response, 201, { item });
+    }
+    if (parsed.pathname.startsWith("/api/monitored/")) {
+      const route = parsed.pathname.match(/^\/api\/monitored\/([^/]+)(?:\/(refresh|search|match|unmatch))?$/);
+      if (!route) return json(response, 404, { error: "Monitored action not found" });
+      const id = decodeURIComponent(route[1]);
+      const action = route[2] || "";
+      const item = monitored.find((candidate) => candidate.id === id);
+      if (!item) return json(response, 404, { error: "Monitored title not found" });
+      if (request.method === "POST" && action === "refresh") {
+        const refreshed = await monitorMedia(item.mediaId, { autoDownload: item.autoDownload, enabled: item.enabled });
+        return json(response, 200, { item: refreshed });
+      }
+      if (request.method === "POST" && action === "search") {
+        const body = await readJson(request);
+        const results = await searchMonitoredMetadata(item, body.query);
+        return json(response, 200, results);
+      }
+      if (request.method === "POST" && action === "match") {
+        const body = await readJson(request);
+        const matched = await matchMonitoredMetadata(item, body.query, body.key);
+        return json(response, 200, { item: matched });
+      }
+      if (request.method === "POST" && action === "unmatch") {
+        const unmatched = await unmatchMonitoredMetadata(item);
+        return json(response, 200, { item: unmatched });
+      }
+      if (request.method === "PUT" && !action) {
+        const body = await readJson(request);
+        if (typeof body.enabled === "boolean") item.enabled = body.enabled;
+        if (typeof body.autoDownload === "boolean") {
+          item.autoDownload = body.autoDownload;
+          if (body.autoDownload) item.servarrSync = false;
+        }
+        if (typeof body.servarrSync === "boolean") {
+          if (body.servarrSync && !item.metadata) return json(response, 400, { error: "Pin a metadata match before enabling Servarr wanted sync" });
+          item.servarrSync = body.servarrSync;
+          if (body.servarrSync) item.autoDownload = false;
+          if (!body.servarrSync) {
+            item.servarrStatus = null;
+            item.servarrLastError = null;
+          }
+        }
+        await saveMonitored();
+        if ((item.autoDownload || item.servarrSync) && item.enabled) await reconcileMonitoredDownloads();
+        return json(response, 200, { item: publicMonitored(item) });
+      }
+      if (request.method === "DELETE" && !action) {
+        monitored = monitored.filter((candidate) => candidate.id !== id);
+        await saveMonitored();
+        return json(response, 200, { ok: true });
+      }
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/library") {
+      if (!library.length && settings.playlistUrl) {
+        try {
+          await refreshLibrary();
+        } catch (error) {
+          libraryMeta.error = error.message;
+        }
+      }
+      return json(response, 200, { items: visibleLibrary().map((item) => publicMedia(item)), meta: libraryMeta });
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/library/refresh") {
+      const items = await refreshLibrary();
+      return json(response, 200, { items: visibleLibrary().map((item) => publicMedia(item)), meta: libraryMeta });
+    }
+    if (request.method === "GET" && parsed.pathname.startsWith("/api/library/")) {
+      const id = decodeURIComponent(parsed.pathname.slice("/api/library/".length));
+      const media = library.find((item) => item.id === id);
+      if (!media) return json(response, 404, { error: "Media item not found" });
+      if (media.isAdult && !settings.adultContentEnabled) return json(response, 404, { error: "Media item not found" });
+      return json(response, 200, { item: publicMedia(media, true) });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/queue") {
+      cleanupFinishedQueue();
+      return json(response, 200, { items: queueSnapshot() });
+    }
+    if (request.method === "DELETE" && parsed.pathname === "/api/queue/finished") {
+      for (let index = queue.length - 1; index >= 0; index -= 1) {
+        if (!["queued", "downloading"].includes(queue[index].status)) queue.splice(index, 1);
+      }
+      store.deleteFinishedQueueJobs();
+      sendQueue();
+      return json(response, 200, { ok: true });
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/queue") {
+      const body = await readJson(request);
+      const jobs = await addToQueue(body.mediaId, {
+        seasonNumbers: Array.isArray(body.seasons) ? body.seasons : [],
+        episodeIds: Array.isArray(body.episodeIds) ? body.episodeIds : [],
+        force: body.force === true
+      });
+      return json(response, 201, { items: jobs });
+    }
+    if (request.method === "DELETE" && parsed.pathname.startsWith("/api/queue/")) {
+      const id = parsed.pathname.split("/").pop();
+      const job = queue.find((item) => item.id === id);
+      if (!job) return json(response, 404, { error: "Queue item not found" });
+      if (job.status === "downloading") {
+        job.cancelRequested = true;
+        downloadControllers.get(job.id)?.abort();
+      }
+      else {
+        const index = queue.indexOf(job);
+        queue.splice(index, 1);
+        store.deleteQueueJob(job.id);
+        sendQueue();
+      }
+      return json(response, 200, { ok: true });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/events") {
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive"
+      });
+      response.write(`event: queue\ndata: ${JSON.stringify(queueSnapshot())}\n\n`);
+      clients.add(response);
+      request.on("close", () => clients.delete(response));
+      return;
+    }
+    if (request.method === "GET") return serveStatic(parsed.pathname, response);
+    json(response, 404, { error: "Not found" });
+  } catch (error) {
+    console.error(error);
+    if (parsed.pathname === "/auth/login" || parsed.pathname === "/auth/local" || parsed.pathname === "/auth/callback") {
+      response.writeHead(302, {
+        location: `${parsed.pathname === "/auth/local" ? "/auth/local" : "/auth/login"}?error=${encodeURIComponent(error.message || "Sign-in failed")}`,
+        "cache-control": "no-store"
+      });
+      return response.end();
+    }
+    json(response, 500, { error: error.message || "Unexpected server error" });
+  }
+});
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (monitorTimer) clearInterval(monitorTimer);
+  if (cleanupTimer) clearInterval(cleanupTimer);
+  for (const client of clients) client.end();
+  clients.clear();
+  for (const controller of downloadControllers.values()) controller.abort();
+  const closePromise = server.listening
+    ? new Promise((resolve) => server.close(resolve))
+    : Promise.resolve();
+  await Promise.race([
+    Promise.allSettled([...activeDownloads]),
+    new Promise((resolve) => setTimeout(resolve, 10000))
+  ]);
+  for (const job of queue.filter((item) => item.status === "downloading")) {
+    job.status = "queued";
+    job.startedAt = null;
+    job.downloadedBytes = 0;
+    job.speed = 0;
+    job.recoveryNote = `Requeued after ${signal}`;
+    persistQueueJob(job);
+  }
+  await closePromise;
+  store.checkpoint();
+  store.close();
+  console.log(`ReelFetch stopped after ${signal}`);
+}
+
+async function startServer() {
+  store.initialize({
+    settings: SETTINGS_FILE,
+    users: USERS_FILE,
+    monitored: MONITORED_FILE,
+    downloadHistory: DOWNLOAD_HISTORY_FILE
+  });
+  await loadSettings();
+  await loadUsers();
+  await loadMonitored();
+  await loadDownloadHistory();
+  await loadQueueJobs();
+  await Promise.all([
+    fsp.mkdir(downloadRootForType("movie"), { recursive: true }),
+    fsp.mkdir(downloadRootForType("series"), { recursive: true })
+  ]);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(PORT, "0.0.0.0", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  cleanupTimer = setInterval(() => cleanupFinishedQueue(), 15 * 60 * 1000);
+  cleanupTimer.unref();
+  scheduleMonitoring();
+  processQueue();
+  scheduledLibraryRefresh();
+  const actualPort = server.address().port;
+  console.log(`ReelFetch listening on http://localhost:${actualPort}`);
+}
+
+if (require.main === module) {
+  process.once("SIGINT", () => shutdown("SIGINT").then(() => process.exit(0)));
+  process.once("SIGTERM", () => shutdown("SIGTERM").then(() => process.exit(0)));
+  startServer().catch((error) => {
+    console.error("Could not start ReelFetch:", error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  parseM3U,
+  classifyEntry,
+  episodeInfo,
+  sanitizeName,
+  isAdultEntry,
+  selectQueueItems,
+  hashPassword,
+  verifyPassword,
+  mapGroupsToRole,
+  resolveDownloadPath,
+  normalizeMetadataTitle,
+  titleSimilarity,
+  metadataConfidence,
+  metadataIdentity,
+  sonarrWantedEpisodes,
+  queueJobExpired,
+  downloadKey,
+  shouldQueueDownload,
+  monitorInterval
+};
