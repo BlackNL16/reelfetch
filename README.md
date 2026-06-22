@@ -6,10 +6,11 @@ and series entries from an M3U playlist. Live TV groups are ignored.
 ## Run with Docker
 
 1. Put your playlist URL in `.env`.
-2. Start the app:
+2. Pull and start the app:
 
    ```powershell
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d
    ```
 
 3. Open `http://localhost:8787`.
@@ -147,3 +148,11 @@ that directory.
 The Compose service includes a health check against `/api/health` and allows a
 20-second shutdown window so active downloads can be requeued and SQLite can be
 checkpointed cleanly.
+
+## Publishing
+
+GitHub Actions builds `linux/amd64` and `linux/arm64` images and publishes them
+to `blacknl/reelfetch`. Configure a GitHub Actions repository secret named
+`DOCKERHUB_TOKEN` with a Docker Hub personal access token that has read/write
+permission. Pushes to `main` update `latest`; tags such as `v1.0.0` also publish
+`1.0.0` and `1.0`.

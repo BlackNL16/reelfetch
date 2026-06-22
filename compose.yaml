@@ -1,6 +1,6 @@
 services:
   reelfetch:
-    build: .
+    image: blacknl/reelfetch:latest
     container_name: reelfetch
     restart: unless-stopped
     env_file:
