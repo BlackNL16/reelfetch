@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>ReelFetch</Name>
+  <Repository>blacknl/reelfetch:latest</Repository>
+  <Registry>https://hub.docker.com/r/blacknl/reelfetch</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/BlackNL16/reelfetch/issues</Support>
+  <Project>https://github.com/BlackNL16/reelfetch</Project>
+  <Overview>Browse and download movie and series entries from an M3U playlist. Live TV entries are ignored.</Overview>
+  <Category>Downloaders:</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/BlackNL16/reelfetch/main/deploy/unraid-reelfetch.xml</TemplateURL>
+  <ExtraParams>--stop-timeout=20</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Web interface" Target="8787" Default="8787" Mode="tcp" Description="ReelFetch web interface" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="App data" Target="/app/data" Default="/mnt/user/appdata/reelfetch" Mode="rw" Description="SQLite database and persistent settings" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/reelfetch</Config>
+  <Config Name="Downloads" Target="/downloads" Default="/mnt/user/downloads" Mode="rw" Description="Movie and series download staging directory" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/downloads</Config>
+  <Config Name="Concurrent downloads" Target="MAX_CONCURRENT_DOWNLOADS" Default="2" Mode="" Description="Maximum simultaneous downloads" Type="Variable" Display="advanced" Required="false" Mask="false">2</Config>
+  <Config Name="Monitoring interval" Target="MONITOR_INTERVAL_MINUTES" Default="15" Mode="" Description="Background playlist refresh interval in minutes" Type="Variable" Display="advanced" Required="false" Mask="false">15</Config>
+</Container>

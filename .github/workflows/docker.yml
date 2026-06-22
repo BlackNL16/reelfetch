@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
+    paths:
+      - Dockerfile
+      - package.json
+      - server.js
+      - storage.js
+      - public/**
+      - .dockerignore
+      - compose.yaml
+      - deploy/**
+      - .github/workflows/docker.yml
   workflow_dispatch:
 
 permissions:
@@ -27,6 +37,13 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Validate deployment examples
+        run: |
+          touch .env
+          docker compose -f compose.yaml config --quiet
+          docker compose -f deploy/portainer-stack.yaml config --quiet
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('deploy/unraid-reelfetch.xml')"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

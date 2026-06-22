@@ -15,6 +15,12 @@ and series entries from an M3U playlist. Live TV groups are ignored.
 
 3. Open `http://localhost:8787`.
 
+Detailed examples are available for:
+
+- [Docker Compose and Docker CLI](docs/deployment.md#docker-compose)
+- [Portainer stacks](docs/deployment.md#portainer)
+- [Unraid manual containers and templates](docs/deployment.md#unraid)
+
 Downloads default to `/downloads/Movies` and `/downloads/Series`. Both destinations
 can be changed independently in **Settings → Download folders**. Series retain
 the `Show Name/Season 01/` organization inside the configured series folder.
