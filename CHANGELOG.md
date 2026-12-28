@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0 - 2026-12-28
+
+### Added
+
+- Messages through Discord, Telegram, or ntfy for failed downloads, refused imports,
+  playlist problems, and low disk space
+- The queue waits when free disk space would drop below 5 GB. The amount can be
+  changed under Settings
+- The last playlist is saved, so the library is available right after a restart, even
+  when the provider is not
+
+### Changed
+
+- Finished episodes are grouped by series, with a count for each import result
+- Small text in Settings and other screens is larger
+- A playlist without entries is treated as an error, and the current library stays
+
+### Fixed
+
+- Restarts and most settings no longer sign everyone out
+- A new password signs that user out in other browsers
+- Empty season and series folders are removed after an import
+
 ## 1.1.0 - 2026-12-28
 
 ### Added

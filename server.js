@@ -2,6 +2,8 @@ const http = require("node:http");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
+const zlib = require("node:zlib");
+const { promisify } = require("node:util");
 const { pipeline } = require("node:stream/promises");
 const { URL } = require("node:url");
 const {
@@ -15,12 +17,14 @@ const {
 } = require("node:crypto");
 const { SqliteStore } = require("./storage");
 const { importFiles, remotePath, serviceName } = require("./servarr");
+const { CHANNELS, checkChannel, createNotifier, mergeNotifications, publicNotifications, sendMessage } = require("./notify");
 
 loadEnv(path.join(__dirname, ".env"));
 
 const PORT = Number(process.env.PORT || 8787);
 const DOWNLOAD_DIR = path.resolve(__dirname, process.env.DOWNLOAD_DIR || "/downloads");
 const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || "data");
+const PLAYLIST_CACHE_FILE = path.join(DATA_DIR, "playlist-cache.m3u.gz");
 const DATABASE_FILE = path.join(DATA_DIR, "reelfetch.db");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
@@ -56,6 +60,8 @@ let settings = {
   sonarrPath: "",
   radarrImport: false,
   radarrPath: "",
+  minFreeGb: 5,
+  notifications: mergeNotifications({}),
   queueRetentionHours: 24,
   monitorIntervalMinutes: monitorInterval(process.env.MONITOR_INTERVAL_MINUTES, 15)
 };
@@ -87,6 +93,8 @@ let connectionsFreeAt = 0;
 let queueTimer = null;
 const ACTIVE_JOB_STATUSES = new Set(["queued", "downloading", "paused"]);
 let refreshPromise = null;
+const [NOTIFICATION_DELAY] = secondsList(process.env.NOTIFICATION_DELAY_SECONDS, [30]);
+const notifier = createNotifier({ getSettings: () => settings.notifications, delay: NOTIFICATION_DELAY });
 let monitorTimer = null;
 let cleanupTimer = null;
 let shuttingDown = false;
@@ -307,6 +315,63 @@ function relinkMonitoredMovies(items, media) {
   return changed;
 }
 
+const gzip = promisify(zlib.gzip);
+const gunzip = promisify(zlib.gunzip);
+let cachedPlaylistHash = null;
+
+function playlistCacheHeader() {
+  return `#REELFETCH-SOURCE ${createHash("sha256").update(settings.playlistUrl).digest("hex")}\n`;
+}
+
+// Keeps the last playlist on disk, so a restart does not depend on the provider.
+// The time of the file is the time of the last successful refresh.
+async function cachePlaylist(text) {
+  try {
+    const content = playlistCacheHeader() + text;
+    const hash = createHash("sha256").update(content).digest("hex");
+    if (hash === cachedPlaylistHash) {
+      await fsp.utimes(PLAYLIST_CACHE_FILE, new Date(), new Date());
+      return;
+    }
+    const temporary = `${PLAYLIST_CACHE_FILE}.tmp`;
+    await fsp.writeFile(temporary, await gzip(content), { mode: 0o600 });
+    await fsp.rename(temporary, PLAYLIST_CACHE_FILE);
+    cachedPlaylistHash = hash;
+  } catch (error) {
+    cachedPlaylistHash = null;
+    console.error("Could not save the playlist for the next start:", error.message);
+  }
+}
+
+async function loadCachedLibrary() {
+  if (!settings.playlistUrl || !fs.existsSync(PLAYLIST_CACHE_FILE)) return;
+  try {
+    const content = (await gunzip(await fsp.readFile(PLAYLIST_CACHE_FILE))).toString("utf8");
+    if (!content.startsWith(playlistCacheHeader())) return;
+    library = parseM3U(content);
+    const { mtime } = await fsp.stat(PLAYLIST_CACHE_FILE);
+    libraryMeta = { refreshedAt: mtime.toISOString(), error: null, sourceConfigured: true, itemCount: library.length };
+    cachedPlaylistHash = createHash("sha256").update(content).digest("hex");
+  } catch (error) {
+    console.error("Could not read the saved playlist:", error.message);
+  }
+}
+
+const PLAYLIST_FAILURES_BEFORE_NOTICE = 3;
+let playlistFailures = 0;
+
+function playlistWorks() {
+  if (playlistFailures >= PLAYLIST_FAILURES_BEFORE_NOTICE) notifier.add("playlist", "The playlist can be loaded again");
+  playlistFailures = 0;
+}
+
+function playlistFailed(error) {
+  playlistFailures += 1;
+  if (playlistFailures === PLAYLIST_FAILURES_BEFORE_NOTICE) {
+    notifier.add("playlist", `The playlist could not be loaded ${playlistFailures} times in a row: ${error.message}`);
+  }
+}
+
 async function performLibraryRefresh() {
   if (!settings.playlistUrl) throw new Error("Playlist URL is not configured");
   const response = await fetch(settings.playlistUrl, {
@@ -315,7 +380,11 @@ async function performLibraryRefresh() {
   });
   if (!response.ok) throw new Error(`Playlist request failed with ${response.status}`);
   const text = await response.text();
+  // Some providers answer with an empty page when something is wrong.
+  if (!text.includes("#EXTINF")) throw new Error("The playlist has no entries");
   library = parseM3U(text);
+  await cachePlaylist(text);
+  playlistWorks();
   libraryMeta = {
     refreshedAt: new Date().toISOString(),
     error: null,
@@ -340,6 +409,11 @@ function refreshLibrary() {
 function monitorInterval(value, fallback = 15) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? Math.max(5, Math.min(1440, parsed)) : fallback;
+}
+
+function freeSpaceSetting(value, fallback) {
+  const parsed = value === null || value === "" ? NaN : Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(100000, parsed)) : fallback;
 }
 
 async function loadSettings() {
@@ -374,6 +448,8 @@ async function loadSettings() {
       sonarrPath: typeof saved.sonarrPath === "string" ? saved.sonarrPath : "",
       radarrImport: saved.radarrImport === true,
       radarrPath: typeof saved.radarrPath === "string" ? saved.radarrPath : "",
+      minFreeGb: freeSpaceSetting(saved.minFreeGb, 5),
+      notifications: mergeNotifications(saved.notifications),
       queueRetentionHours: Number.isFinite(Number(saved.queueRetentionHours))
         ? Math.max(1, Math.min(720, Number(saved.queueRetentionHours)))
         : 24,
@@ -415,6 +491,8 @@ async function saveSettings(next) {
     sonarrPath: typeof next.sonarrPath === "string" ? next.sonarrPath.trim() : settings.sonarrPath,
     radarrImport: typeof next.radarrImport === "boolean" ? next.radarrImport : settings.radarrImport,
     radarrPath: typeof next.radarrPath === "string" ? next.radarrPath.trim() : settings.radarrPath,
+    minFreeGb: freeSpaceSetting(next.minFreeGb, settings.minFreeGb),
+    notifications: mergeNotifications(next.notifications, settings.notifications),
     queueRetentionHours: Number.isFinite(Number(next.queueRetentionHours))
       ? Math.max(1, Math.min(720, Number(next.queueRetentionHours)))
       : settings.queueRetentionHours,
@@ -497,6 +575,40 @@ async function loadQueueJobs() {
 
 function persistQueueJob(job) {
   store.saveQueueJob(job);
+}
+
+function publicSettings() {
+  const localAdmin = users.find((user) => user.source === "local" && user.role === "admin" && user.enabled !== false);
+  return {
+    playlistConfigured: Boolean(settings.playlistUrl),
+    movieDownloadPath: settings.movieDownloadPath,
+    seriesDownloadPath: settings.seriesDownloadPath,
+    adultContentEnabled: settings.adultContentEnabled,
+    authMode: settings.authMode,
+    basicUsername: settings.basicUsername || localAdmin?.username || "",
+    basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
+    oidcIssuer: settings.oidcIssuer,
+    oidcClientId: settings.oidcClientId,
+    oidcClientSecretConfigured: Boolean(settings.oidcClientSecret),
+    oidcBaseUrl: settings.oidcBaseUrl,
+    oidcForceLogin: settings.oidcForceLogin,
+    oidcGroupsClaim: settings.oidcGroupsClaim,
+    oidcAdminGroup: settings.oidcAdminGroup,
+    oidcUserGroup: settings.oidcUserGroup,
+    oidcUnmatchedRole: settings.oidcUnmatchedRole,
+    sonarrUrl: settings.sonarrUrl,
+    sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
+    radarrUrl: settings.radarrUrl,
+    radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
+    sonarrImport: settings.sonarrImport,
+    sonarrPath: settings.sonarrPath,
+    radarrImport: settings.radarrImport,
+    radarrPath: settings.radarrPath,
+    queueRetentionHours: settings.queueRetentionHours,
+    monitorIntervalMinutes: settings.monitorIntervalMinutes,
+    minFreeGb: settings.minFreeGb,
+    notifications: publicNotifications(settings.notifications)
+  };
 }
 
 function publicUser(user) {
@@ -642,14 +754,16 @@ function basicUser(request) {
 
 function authenticatedSession(request) {
   const token = parseCookies(request).reelfetch_session;
-  const session = token ? sessions.get(token) : null;
-  if (!session || session.expiresAt < Date.now()) {
-    if (token) sessions.delete(token);
+  const key = token ? sessionKey(token) : null;
+  const session = key ? sessions.get(key) : null;
+  if (!session) return null;
+  if (session.expiresAt < Date.now()) {
+    dropSession(key);
     return null;
   }
   const user = users.find((candidate) => candidate.id === session.userId && candidate.enabled !== false);
   if (!user) {
-    sessions.delete(token);
+    dropSession(key);
     return null;
   }
   return { ...session, user };
@@ -750,9 +864,44 @@ function recordLoginFailure(request) {
   loginFailures.set(key, entry);
 }
 
+// Only a hash is stored, so a copy of the database cannot be used to sign in.
+function sessionKey(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function currentSessionKey(request) {
+  const token = parseCookies(request).reelfetch_session;
+  return token ? sessionKey(token) : null;
+}
+
+function dropSession(key) {
+  sessions.delete(key);
+  store.deleteSession(key);
+}
+
+function dropSessions(matches) {
+  for (const [key, session] of [...sessions]) if (matches(session, key)) dropSession(key);
+}
+
+function loadSessions() {
+  store.deleteExpiredSessions(Date.now());
+  for (const { key, ...session } of store.loadSessions()) sessions.set(key, session);
+}
+
+// Everyone signs in again when this changes, and only then.
+function signInSettings() {
+  const names = ["authMode", ...(settings.authMode === "oidc" ? [
+    "oidcIssuer", "oidcClientId", "oidcClientSecret", "oidcBaseUrl",
+    "oidcGroupsClaim", "oidcAdminGroup", "oidcUserGroup", "oidcUnmatchedRole"
+  ] : [])];
+  return JSON.stringify(names.map((name) => settings[name]));
+}
+
 function createSession(user) {
   const token = base64Url(randomBytes(32));
-  sessions.set(token, { userId: user.id, method: user.source, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
+  const session = { userId: user.id, method: user.source, expiresAt: Date.now() + 12 * 60 * 60 * 1000 };
+  sessions.set(sessionKey(token), session);
+  store.saveSession(sessionKey(token), session);
   return token;
 }
 
@@ -1444,6 +1593,13 @@ async function removePartial(job) {
   if (!shared) await fsp.rm(file, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
 }
 
+function jobName(job) {
+  const { season, episode } = job.item;
+  return job.type === "series" && season
+    ? `${job.parentTitle} S${String(season).padStart(2, "0")}E${String(episode || 0).padStart(2, "0")}`
+    : job.parentTitle;
+}
+
 async function downloadJob(job) {
   job.status = "downloading";
   delete job.retryAt;
@@ -1458,8 +1614,10 @@ async function downloadJob(job) {
   const controller = new AbortController();
   downloadControllers.set(job.id, controller);
   let writeFailed = false;
+  let lowSpace = null;
   try {
     await fsp.mkdir(path.dirname(target), { recursive: true });
+    await checkSpace(job, remainingBytes(job));
     const { response, offset, total } = await openDownload(
       job,
       partial,
@@ -1469,6 +1627,7 @@ async function downloadJob(job) {
     const encoded = Boolean(response.headers.get("content-encoding"));
     job.totalBytes = total || (encoded ? null : Number(response.headers.get("content-length")) || null);
     job.downloadedBytes = offset;
+    await checkSpace(job, job.totalBytes ? job.totalBytes - offset : 0);
     job.resume = {
       file: partial,
       total: job.totalBytes,
@@ -1501,6 +1660,11 @@ async function downloadJob(job) {
           if (!job.lastPersistedAt || now - job.lastPersistedAt > 5000) {
             job.lastPersistedAt = now;
             persistQueueJob(job);
+            checkSpace(job, remainingBytes(job)).catch((error) => {
+              if (!(error instanceof LowSpaceError)) return;
+              lowSpace = error;
+              controller.abort();
+            });
           }
           lastUpdate = now;
         }
@@ -1532,9 +1696,13 @@ async function downloadJob(job) {
     }
     delete job.importStatus;
     delete job.importMessage;
-    if (automaticImport(job.type) && canImport(job)) scheduleImport(job);
+    job.importAutomatic = automaticImport(job.type);
+    if (job.importAutomatic && canImport(job)) scheduleImport(job);
   } catch (error) {
+    controller.abort();
     releaseConnection();
+    if (error instanceof LowSpaceError) lowSpace = error;
+    if (error.code === "ENOSPC" && settings.minFreeGb) lowSpace = new LowSpaceError(0, remainingBytes(job));
     if (job.cancelRequested) {
       job.status = "cancelled";
       job.finishedAt = new Date().toISOString();
@@ -1544,12 +1712,16 @@ async function downloadJob(job) {
     } else if (shuttingDown) {
       job.status = "queued";
       job.recoveryNote = "Requeued during ReelFetch shutdown";
+    } else if (lowSpace) {
+      job.status = "queued";
+      holdForSpace(job, lowSpace);
     } else if (writeFailed || !isTemporary(error) || !scheduleRetry(job, error)) {
       job.status = "failed";
       job.error = error.message;
       job.finishedAt = new Date().toISOString();
       // A full disk should get its space back; a network failure can resume.
       if (writeFailed) await removePartial(job);
+      notifier.add("downloads", `${jobName(job)}: ${job.error}`);
     }
   } finally {
     downloadControllers.delete(job.id);
@@ -1596,12 +1768,14 @@ function applyQueueAction(action, selection = {}) {
   const waiting = jobs.filter((job) => job.status !== "downloading");
   if (action === "import") {
     jobs = jobs.filter(canImport);
+    for (const job of jobs) job.importAutomatic = false;
     jobs.forEach(scheduleImport);
   }
   if (action === "cancel") removeQueueJobs(waiting);
   if (action === "pause") for (const job of waiting) job.status = "paused";
   if (action === "resume") for (const job of waiting) job.status = "queued";
   if (["pause", "resume", "retry", "top"].includes(action)) waiting.forEach(clearRetry);
+  if (action !== "import") clearStorageHolds();
   if (action === "retry") {
     const targets = new Set(queue.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).map(targetFor));
     jobs = waiting.filter((job) => {
@@ -1637,6 +1811,82 @@ function sortQueue() {
   queue.sort((left, right) => (left.order || 0) - (right.order || 0));
 }
 
+const GIGABYTE = 1024 ** 3;
+const STORAGE_CHECK_INTERVAL = 60 * 1000;
+const STORAGE_NOTICE_INTERVAL = 6 * 60 * 60 * 1000;
+const storageHolds = new Map();
+const storageNotices = new Map();
+let storageTimer = null;
+
+class LowSpaceError extends Error {
+  constructor(freeBytes, neededBytes) {
+    super("There is not enough free disk space");
+    Object.assign(this, { freeBytes, neededBytes });
+  }
+}
+
+async function freeSpace(folder) {
+  const stats = await fsp.statfs(folder);
+  return Number(stats.bavail) * Number(stats.bsize);
+}
+
+// Counts what this download still needs, and what running ones will still write.
+async function checkSpace(job, neededBytes) {
+  if (!settings.minFreeGb) return;
+  const free = await freeSpace(downloadRootForType(job.type));
+  const promised = queue.reduce((total, other) => other !== job && other.type === job.type && other.status === "downloading" && other.totalBytes
+    ? total + Math.max(0, other.totalBytes - other.downloadedBytes)
+    : total, 0);
+  if (free - promised - neededBytes < settings.minFreeGb * GIGABYTE) throw new LowSpaceError(free, neededBytes);
+}
+
+function remainingBytes(job) {
+  return job.totalBytes ? Math.max(0, job.totalBytes - (job.resume ? job.downloadedBytes : 0)) : 0;
+}
+
+function publicHolds() {
+  return [...storageHolds].map(([type, hold]) => ({ type, ...hold, keepFreeBytes: settings.minFreeGb * GIGABYTE }));
+}
+
+function holdForSpace(job, error) {
+  storageHolds.set(job.type, {
+    jobId: job.id,
+    title: job.parentTitle,
+    folder: downloadRootForType(job.type),
+    freeBytes: error.freeBytes ?? null,
+    neededBytes: error.neededBytes || 0
+  });
+  broadcast("holds", publicHolds());
+  if (Date.now() - (storageNotices.get(job.type) || 0) > STORAGE_NOTICE_INTERVAL) {
+    storageNotices.set(job.type, Date.now());
+    notifier.add("storage", `Downloads to ${downloadRootForType(job.type)} are waiting for free disk space. They continue by themselves`);
+  }
+  clearTimeout(storageTimer);
+  storageTimer = setTimeout(recheckSpace, STORAGE_CHECK_INTERVAL);
+}
+
+async function recheckSpace() {
+  for (const [type, hold] of [...storageHolds]) {
+    const job = queue.find((item) => item.id === hold.jobId && item.status === "queued");
+    try {
+      if (job) await checkSpace(job, remainingBytes(job));
+      storageHolds.delete(type);
+    } catch (error) {
+      if (error instanceof LowSpaceError) Object.assign(hold, { freeBytes: error.freeBytes, neededBytes: error.neededBytes });
+    }
+  }
+  if (shuttingDown) return;
+  broadcast("holds", publicHolds());
+  if (storageHolds.size) storageTimer = setTimeout(recheckSpace, STORAGE_CHECK_INTERVAL);
+  processQueue();
+}
+
+function clearStorageHolds() {
+  if (!storageHolds.size) return;
+  storageHolds.clear();
+  broadcast("holds", []);
+}
+
 // Providers often limit connections, and keep counting one for a moment after it
 // closes. Opening the next one too soon can make them drop another download.
 function releaseConnection() {
@@ -1648,7 +1898,7 @@ function processQueue() {
   if (shuttingDown) return;
   const active = queue.filter((job) => job.status === "downloading").length;
   const available = MAX_CONCURRENT - active;
-  const queued = queue.filter((job) => job.status === "queued");
+  const queued = queue.filter((job) => job.status === "queued" && !storageHolds.has(job.type));
   if (available <= 0 || !queued.length) return;
   const now = Date.now();
   const ready = now < connectionsFreeAt ? [] : queued.filter((job) => !(job.retryAt > now)).slice(0, available);
@@ -1918,6 +2168,8 @@ async function runImportBatch(jobs) {
     if (shuttingDown) return;
     open.delete(job);
     setImportStatus(job, status, message);
+    // Whoever imports by hand sees the result on the page.
+    if (job.importAutomatic && ["rejected", "skipped", "failed"].includes(status)) notifier.add("imports", `${jobName(job)}: ${message}`);
     sendTimer ??= setImmediate(() => {
       sendTimer = null;
       sendQueue();
@@ -1948,6 +2200,26 @@ async function runImportBatch(jobs) {
     // Tried again by retryImports(), for example after Sonarr restarts.
     for (const job of [...open]) report({ job }, "waiting", error.message);
   }
+  if (type === "series" && !shuttingDown) removeEmptyFolders(root, jobs[0].destination);
+}
+
+// Imports leave empty season folders behind. Synchronous calls keep a download
+// from starting in a folder between the check and its removal.
+function removeEmptyFolders(root, destination) {
+  const [show, ...rest] = path.normalize(destination).split(path.sep);
+  if (!rest.length || !show || show === "..") return;
+  const folder = path.join(root, show);
+  if (queue.some((job) => job.status === "downloading" && targetFor(job).startsWith(folder + path.sep))) return;
+  const remove = (target) => {
+    // rmdir refuses folders that still have something in them.
+    try { fs.rmdirSync(target); } catch {}
+  };
+  try {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) remove(path.join(folder, entry.name));
+  } catch {
+    return;
+  }
+  remove(folder);
 }
 
 // Sonarr and Radarr usually run as another user, who must be able to move the file.
@@ -2070,6 +2342,7 @@ async function scheduledLibraryRefresh() {
     await refreshLibrary();
   } catch (error) {
     libraryMeta.error = error.message;
+    playlistFailed(error);
     broadcast("library", libraryMeta);
     console.error("Scheduled library refresh failed:", error.message);
   }
@@ -2231,7 +2504,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (request.method === "GET" && parsed.pathname === "/auth/logout") {
       const token = parseCookies(request).reelfetch_session;
-      if (token) sessions.delete(token);
+      if (token) dropSession(sessionKey(token));
       response.writeHead(302, {
         location: settings.authMode === "oidc" || settings.authMode === "forms" ? "/auth/login" : "/",
         "set-cookie": "reelfetch_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
@@ -2245,7 +2518,7 @@ const server = http.createServer(async (request, response) => {
     const currentUser = auth.user;
 
     if ((parsed.pathname === "/api/settings" || parsed.pathname.startsWith("/api/users")
-      || parsed.pathname.startsWith("/api/servarr"))
+      || parsed.pathname.startsWith("/api/servarr") || parsed.pathname.startsWith("/api/notifications"))
       && currentUser?.role !== "admin") {
       return json(response, 403, { error: "Administrator access required" });
     }
@@ -2269,41 +2542,24 @@ const server = http.createServer(async (request, response) => {
       return json(response, 200, await getStorageStats());
     }
     if (request.method === "GET" && parsed.pathname === "/api/settings") {
-      const localAdmin = users.find((user) => user.source === "local" && user.role === "admin" && user.enabled !== false);
-      return json(response, 200, {
-        playlistConfigured: Boolean(settings.playlistUrl),
-        movieDownloadPath: settings.movieDownloadPath,
-        seriesDownloadPath: settings.seriesDownloadPath,
-        adultContentEnabled: settings.adultContentEnabled,
-        authMode: settings.authMode,
-        basicUsername: settings.basicUsername || localAdmin?.username || "",
-        basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
-        oidcIssuer: settings.oidcIssuer,
-        oidcClientId: settings.oidcClientId,
-        oidcClientSecretConfigured: Boolean(settings.oidcClientSecret),
-        oidcBaseUrl: settings.oidcBaseUrl,
-        oidcForceLogin: settings.oidcForceLogin,
-        oidcGroupsClaim: settings.oidcGroupsClaim,
-        oidcAdminGroup: settings.oidcAdminGroup,
-        oidcUserGroup: settings.oidcUserGroup,
-        oidcUnmatchedRole: settings.oidcUnmatchedRole,
-        sonarrUrl: settings.sonarrUrl,
-        sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
-        radarrUrl: settings.radarrUrl,
-        radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
-        sonarrImport: settings.sonarrImport,
-        sonarrPath: settings.sonarrPath,
-        radarrImport: settings.radarrImport,
-        radarrPath: settings.radarrPath,
-        queueRetentionHours: settings.queueRetentionHours,
-        monitorIntervalMinutes: settings.monitorIntervalMinutes
-      });
+      return json(response, 200, publicSettings());
     }
     if (request.method === "POST" && parsed.pathname === "/api/servarr/test") {
       const body = await readJson(request);
       if (!["series", "movie"].includes(body.type)) return json(response, 400, { error: "Choose Sonarr or Radarr" });
       try {
         return json(response, 200, await testServarr(body.type, body));
+      } catch (error) {
+        return json(response, 502, { error: error.message });
+      }
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/notifications/test") {
+      const body = await readJson(request);
+      if (!Object.hasOwn(CHANNELS, String(body.channel))) return json(response, 400, { error: "Unknown channel" });
+      const config = mergeNotifications({ [body.channel]: body.config }, settings.notifications)[body.channel];
+      try {
+        await sendMessage(body.channel, config, "ReelFetch\n\nThis is a test message. Notifications work.");
+        return json(response, 200, { ok: true });
       } catch (error) {
         return json(response, 502, { error: error.message });
       }
@@ -2348,7 +2604,10 @@ const server = http.createServer(async (request, response) => {
       user.role = nextRole;
       user.enabled = nextEnabled;
       if (typeof body.displayName === "string" && body.displayName.trim()) user.displayName = body.displayName.trim();
-      if (user.source === "local" && typeof body.password === "string" && body.password) user.passwordHash = hashPassword(body.password);
+      if (user.source === "local" && typeof body.password === "string" && body.password) {
+        user.passwordHash = hashPassword(body.password);
+        dropSessions((session, key) => session.userId === user.id && key !== currentSessionKey(request));
+      }
       await saveUsers();
       return json(response, 200, { item: publicUser(user) });
     }
@@ -2390,6 +2649,15 @@ const server = http.createServer(async (request, response) => {
       const monitorIntervalMinutes = monitorInterval(body.monitorIntervalMinutes, settings.monitorIntervalMinutes);
       if (sonarrUrl) normalizeServarrUrl(sonarrUrl);
       if (radarrUrl) normalizeServarrUrl(radarrUrl);
+      const nextNotifications = mergeNotifications(body.notifications, settings.notifications);
+      for (const name of Object.keys(CHANNELS).filter((channel) => nextNotifications[channel].enabled)) {
+        try {
+          checkChannel(name, nextNotifications[name]);
+        } catch (error) {
+          return json(response, 400, { error: error.message });
+        }
+      }
+      const signInBefore = signInSettings();
       const hasLocalAdmin = users.some((user) => user.source === "local" && user.role === "admin" && user.enabled !== false && user.passwordHash);
       const hasProspectiveLocalAdmin = Boolean(basicUsername && basicPasswordHash);
       if ((authMode === "basic" || authMode === "forms") && !hasLocalAdmin && !hasProspectiveLocalAdmin) {
@@ -2430,48 +2698,29 @@ const server = http.createServer(async (request, response) => {
         sonarrPath: body.sonarrPath,
         radarrImport: body.radarrImport,
         radarrPath: body.radarrPath,
+        minFreeGb: body.minFreeGb,
+        notifications: body.notifications,
         queueRetentionHours,
         monitorIntervalMinutes
       });
       servarrEntries.clear();
       scheduleMonitoring();
-      if (basicUsername && basicPasswordHash) await ensureLocalAdmin(basicUsername, basicPasswordHash);
-      sessions.clear();
-      oidcFlows.clear();
+      const localAdmin = basicUsername && basicPasswordHash ? await ensureLocalAdmin(basicUsername, basicPasswordHash) : null;
+      const signInChanged = signInSettings() !== signInBefore;
+      if (signInChanged) {
+        dropSessions(() => true);
+        oidcFlows.clear();
+      } else if (newBasicPassword && localAdmin) {
+        dropSessions((session, key) => session.userId === localAdmin.id && key !== currentSessionKey(request));
+      }
+      const signInAgain = signInChanged || (settings.authMode === "basic" && Boolean(newBasicPassword));
+      clearStorageHolds();
+      processQueue();
       if (sourceChanged) {
         library = [];
         libraryMeta.refreshedAt = null;
       }
-      const localAdmin = users.find((user) => user.source === "local" && user.role === "admin" && user.enabled !== false);
-      return json(response, 200, {
-        playlistConfigured: Boolean(settings.playlistUrl),
-        movieDownloadPath: settings.movieDownloadPath,
-        seriesDownloadPath: settings.seriesDownloadPath,
-        adultContentEnabled: settings.adultContentEnabled,
-        authMode: settings.authMode,
-        basicUsername: settings.basicUsername || localAdmin?.username || "",
-        basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
-        oidcIssuer: settings.oidcIssuer,
-        oidcClientId: settings.oidcClientId,
-        oidcClientSecretConfigured: Boolean(settings.oidcClientSecret),
-        oidcBaseUrl: settings.oidcBaseUrl,
-        oidcForceLogin: settings.oidcForceLogin,
-        oidcGroupsClaim: settings.oidcGroupsClaim,
-        oidcAdminGroup: settings.oidcAdminGroup,
-        oidcUserGroup: settings.oidcUserGroup,
-        oidcUnmatchedRole: settings.oidcUnmatchedRole,
-        sonarrUrl: settings.sonarrUrl,
-        sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
-        radarrUrl: settings.radarrUrl,
-        radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
-        sonarrImport: settings.sonarrImport,
-        sonarrPath: settings.sonarrPath,
-        radarrImport: settings.radarrImport,
-        radarrPath: settings.radarrPath,
-        queueRetentionHours: settings.queueRetentionHours,
-        monitorIntervalMinutes: settings.monitorIntervalMinutes,
-        sourceChanged
-      });
+      return json(response, 200, { ...publicSettings(), sourceChanged, signInAgain });
     }
     if (request.method === "GET" && parsed.pathname === "/api/monitored") {
       return json(response, 200, { items: monitored.map(publicMonitored) });
@@ -2558,7 +2807,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (request.method === "GET" && parsed.pathname === "/api/queue") {
       cleanupFinishedQueue();
-      return json(response, 200, { items: queueSnapshot() });
+      return json(response, 200, { items: queueSnapshot(), holds: publicHolds() });
     }
     if (request.method === "DELETE" && parsed.pathname === "/api/queue/finished") {
       const statuses = (parsed.searchParams.get("status") || "").split(",").filter(Boolean);
@@ -2604,6 +2853,7 @@ const server = http.createServer(async (request, response) => {
         connection: "keep-alive"
       });
       response.write(`event: queue\ndata: ${JSON.stringify(queueSnapshot())}\n\n`);
+      response.write(`event: holds\ndata: ${JSON.stringify(publicHolds())}\n\n`);
       clients.add(response);
       request.on("close", () => clients.delete(response));
       return;
@@ -2627,6 +2877,8 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(queueTimer);
+  clearTimeout(storageTimer);
+  notifier.stop();
   if (monitorTimer) clearInterval(monitorTimer);
   if (cleanupTimer) clearInterval(cleanupTimer);
   for (const client of clients) client.end();
@@ -2661,9 +2913,11 @@ async function startServer() {
   });
   await loadSettings();
   await loadUsers();
+  loadSessions();
   await loadMonitored();
   await loadDownloadHistory();
   await loadQueueJobs();
+  await loadCachedLibrary();
   await Promise.all([
     fsp.mkdir(downloadRootForType("movie"), { recursive: true }),
     fsp.mkdir(downloadRootForType("series"), { recursive: true })
@@ -2678,6 +2932,7 @@ async function startServer() {
   cleanupTimer = setInterval(() => {
     cleanupFinishedQueue();
     retryImports();
+    dropSessions((session) => session.expiresAt < Date.now());
   }, 15 * 60 * 1000);
   cleanupTimer.unref();
   scheduleMonitoring();

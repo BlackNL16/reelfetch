@@ -13,6 +13,7 @@ Live TV entries are ignored.
 - Downloads that continue where they stopped after a dropped connection or restart
 - Automatic downloads for monitored titles, or only for what Sonarr or Radarr misses
 - Imports into Sonarr and Radarr, with the result shown in the queue
+- Messages through Discord, Telegram, or ntfy when something needs attention
 - Local accounts or OpenID Connect, with admin and user roles
 
 ## Quick start
@@ -73,6 +74,9 @@ whole series, or everything.
 - **Restarts:** the queue is stored on disk. Interrupted downloads are queued
   again automatically.
 - **Cancelling** a download removes its partial file.
+- **Disk space:** ReelFetch keeps 5 GB free. When a download would use that space,
+  the queue waits and continues by itself later. Change the amount under
+  **Settings → General**, or enter 0 to turn it off.
 
 Finished entries disappear after 24 hours. Change this under **Settings →
 General**, or use **Clear finished** and **Clear failed**. The download history
@@ -123,9 +127,31 @@ imported together. The queue shows the outcome:
 | Waiting | The app could not be reached. ReelFetch tries again within 15 minutes. |
 | Import failed | The app cannot find or move the file. |
 
+Empty season and series folders are removed from the download folder after an
+import.
+
 A title must already exist in Sonarr or Radarr. ReelFetch matches it by the ID
 pinned under **Monitored**, or by an unambiguous title. A movie that is not pinned
 needs its release year in the title. ReelFetch never adds or deletes titles there.
+
+## Notifications
+
+ReelFetch can send a message through Discord, Telegram, or ntfy. Set this up under
+**Settings → Notifications**, and use **Send test message** to check it. You can
+turn each kind of message on or off:
+
+- A download failed, after the automatic retries
+- A file was not imported automatically, with the reason
+- The playlist could not be loaded three times in a row, and when it works again
+- Downloads are waiting for free disk space
+
+Events within 30 seconds are combined into one message.
+
+| Channel | What you need |
+| --- | --- |
+| Discord | A webhook address, from the channel's settings under Integrations |
+| Telegram | A bot token from BotFather, and the ID of the chat. Send the bot a message first |
+| ntfy | The full topic address, and an access token if the topic is protected |
 
 ## Users and sign-in
 
@@ -139,6 +165,9 @@ needs its release year in the title. ReelFetch never adds or deletes titles ther
 **Administrators** manage settings, users, monitored titles, and imports.
 **Users** can browse the library, view monitored titles, and use the queue. The
 queue is shared, so users can also pause or cancel each other's downloads.
+
+A sign-in lasts 12 hours, also when ReelFetch restarts. Everyone signs in again when
+the sign-in settings change. A new password signs that user out everywhere else.
 
 Use HTTPS when ReelFetch can be reached from outside your network.
 
@@ -165,9 +194,11 @@ https://your-reelfetch-host.example/auth/local
 ## Data and privacy
 
 Settings, users, monitored titles, the queue, and the download history are stored
-in `data/reelfetch.db`. The playlist address and stream addresses, which often
-contain your provider login, are not sent to the browser. Saved API keys and
-passwords are not shown again.
+in `data/reelfetch.db`. The last playlist is kept beside it, so the library is
+available right after a restart, even when the provider is not. Keep this folder
+private, because both files contain provider and account details. The playlist address and stream addresses, which often
+contain your provider login, are not sent to the browser. Saved API keys,
+tokens, and passwords are not shown again.
 
 ## Development
 
@@ -185,6 +216,7 @@ the main options.
 | --- | --- |
 | `server.js` | Web server, playlist, downloads, monitoring, and sign-in |
 | `servarr.js` | Imports into Sonarr and Radarr |
+| `notify.js` | Messages to Discord, Telegram, and ntfy |
 | `storage.js` | SQLite storage |
 | `public/` | Web interface |
 | `test/` | Unit and integration tests |

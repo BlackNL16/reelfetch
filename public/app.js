@@ -11,6 +11,7 @@ const icons = {
   pause: '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>',
   play: '<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>',
   import: '<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3zM12 10v5m-2.5-2 2.5 2.5 2.5-2.5"/></svg>',
+  bell: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/></svg>',
   top: '<svg viewBox="0 0 24 24"><path d="M5 4h14M12 20V8m-5 5 5-5 5 5"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3z"/></svg>',
@@ -39,6 +40,7 @@ const state = {
   sort: "title",
   hideDownloaded: false,
   queue: [],
+  holds: [],
   details: new Map(),
   loading: true,
   loadingMore: false,
@@ -72,6 +74,8 @@ const state = {
     sonarrPath: "",
     radarrImport: false,
     radarrPath: "",
+    minFreeGb: 5,
+    notifications: null,
     queueRetentionHours: 24,
     monitorIntervalMinutes: 15
   },
@@ -243,6 +247,15 @@ function queueSpeed() {
 
 function formatNumber(value) {
   return Number(value || 0).toLocaleString();
+}
+
+// The time, with the date when it was not today.
+function formatMoment(value) {
+  const date = new Date(value);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return date.toDateString() === new Date().toDateString()
+    ? time
+    : `${date.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
 }
 
 function formatDuration(seconds) {
@@ -466,7 +479,7 @@ function renderSidebarFoot() {
           <button class="download-status" id="download-status" data-view="queue" hidden></button>
           ${renderStorage()}
           <div class="server-line"><span class="status-dot ${state.meta.error ? "error" : ""}"></span><span>${state.meta.error ? "Source unavailable" : "Server online"}</span></div>
-          <small>${state.meta.refreshedAt ? `Synced ${new Date(state.meta.refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting for first sync"}</small>
+          <small>${state.meta.refreshedAt ? `Synced ${formatMoment(state.meta.refreshedAt)}` : "Waiting for first sync"}</small>
   `;
 }
 
@@ -474,7 +487,7 @@ function renderSourceNotice() {
   return `
         ${state.meta.error ? `
           <div class="notice">
-            <div><strong>Could not reach the playlist source.</strong><span>${escapeHtml(state.meta.error)}</span></div>
+            <div><strong>Could not load the playlist.</strong><span>${escapeHtml(state.meta.error)}${state.meta.refreshedAt ? `. Showing the titles from ${formatMoment(state.meta.refreshedAt)}` : ""}</span></div>
             <button id="notice-refresh">Try again</button>
           </div>` : ""}
   `;
@@ -513,6 +526,82 @@ function authPasswordHelp(mode = state.settings.authMode) {
   return "Local credentials are not used while authentication is disabled.";
 }
 
+const NOTIFICATION_CHANNELS = {
+  discord: { label: "Discord", fields: [["webhook", "Webhook address", "https://discord.com/api/webhooks/…", true]] },
+  telegram: { label: "Telegram", fields: [["token", "Bot token", "Token from BotFather", true], ["chatId", "Chat ID", "123456789", false]] },
+  ntfy: { label: "ntfy", fields: [["url", "Topic address", "https://ntfy.sh/your-topic", false], ["token", "Access token (optional)", "Only for protected topics", true]] }
+};
+const NOTIFICATION_EVENTS = {
+  downloads: ["Failed downloads", "After the automatic retries."],
+  imports: ["Files that were not imported", "For automatic imports into Sonarr and Radarr."],
+  playlist: ["Playlist problems", "After three failed refreshes, and when it works again."],
+  storage: ["Low disk space", "When downloads start waiting for free space."]
+};
+
+function renderNotificationSettings() {
+  const { notifications } = state.settings;
+  const toggle = (id, checked, title, help) => `<label class="settings-toggle compact"><span><strong>${title}</strong>${help ? `<small>${help}</small>` : ""}</span><input id="${id}" type="checkbox" ${checked ? "checked" : ""}><i></i></label>`;
+  const channels = Object.entries(NOTIFICATION_CHANNELS).map(([name, { label, fields }]) => `
+                    <div class="servarr-box">
+                      ${toggle(`${name}-enabled`, notifications?.[name]?.enabled, label, "")}
+                      ${fields.map(([field, title, hint, secret]) => {
+                        const configured = secret && notifications?.[name]?.[`${field}Configured`];
+                        return `<label class="field-label" for="${name}-${field}">${title}<input class="settings-input" id="${name}-${field}" type="${secret ? "password" : "text"}" autocomplete="off" value="${secret ? "" : escapeHtml(notifications?.[name]?.[field] || "")}" placeholder="${configured ? "Configured · enter a new value to replace it" : hint}"></label>`;
+                      }).join("")}
+                      <button type="button" class="secondary-button" data-test-channel="${name}">Send test message</button>
+                      <p class="servarr-result" id="${name}-result" role="status"></p>
+                    </div>`).join("");
+  return `<section class="settings-panel ${state.settingsTab === "notifications" ? "active" : ""}" data-settings-panel="notifications">
+                <div class="panel-heading"><h3>Notifications</h3><p>Get a message when something needs your attention. Events that happen close together are combined.</p></div>
+                <section class="settings-card">
+                  <div class="settings-section-title"><strong>Send to</strong><small>Turn on one or more channels.</small></div>
+                  <div class="servarr-grid channel-grid">${channels}</div>
+                </section>
+                <section class="settings-card">
+                  <div class="settings-section-title"><strong>Send a message for</strong></div>
+                  ${Object.entries(NOTIFICATION_EVENTS).map(([event, [title, help]]) => toggle(`notify-${event}`, notifications?.events?.[event] !== false, title, help)).join("")}
+                </section>
+              </section>`;
+}
+
+function readChannel(name) {
+  const config = { enabled: document.querySelector(`#${name}-enabled`).checked };
+  for (const [field] of NOTIFICATION_CHANNELS[name].fields) config[field] = document.querySelector(`#${name}-${field}`).value;
+  return config;
+}
+
+function readNotifications() {
+  return {
+    ...Object.fromEntries(Object.keys(NOTIFICATION_CHANNELS).map((name) => [name, readChannel(name)])),
+    events: Object.fromEntries(Object.keys(NOTIFICATION_EVENTS).map((event) => [event, document.querySelector(`#notify-${event}`).checked]))
+  };
+}
+
+async function testChannel(button) {
+  const channel = button.dataset.testChannel;
+  const result = document.querySelector(`#${channel}-result`);
+  const show = (text, kind) => {
+    result.textContent = text;
+    result.className = `servarr-result ${kind}`;
+  };
+  button.disabled = true;
+  show("Sending…", "");
+  try {
+    const response = await fetch("/api/notifications/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ channel, config: readChannel(channel) })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The message could not be sent");
+    show("Sent. Check whether the message arrived.", "is-ok");
+  } catch (error) {
+    show(error.message, "is-error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderSettings() {
   return `
     <div class="modal-backdrop" id="settings-backdrop">
@@ -524,8 +613,9 @@ function renderSettings() {
         <form id="settings-form">
           <div class="settings-layout">
             <nav class="settings-tabs" aria-label="Settings sections">
-              <button type="button" class="${state.settingsTab === "general" ? "active" : ""}" data-settings-tab="general" aria-selected="${state.settingsTab === "general"}">${icons.settings}<span><strong>General</strong><small>Source, folders, content</small></span></button>
+              <button type="button" class="${state.settingsTab === "general" ? "active" : ""}" data-settings-tab="general" aria-selected="${state.settingsTab === "general"}">${icons.settings}<span><strong>General</strong><small>Source and folders</small></span></button>
               <button type="button" class="${state.settingsTab === "integrations" ? "active" : ""}" data-settings-tab="integrations" aria-selected="${state.settingsTab === "integrations"}">${icons.activity}<span><strong>Integrations</strong><small>Sonarr and Radarr</small></span></button>
+              <button type="button" class="${state.settingsTab === "notifications" ? "active" : ""}" data-settings-tab="notifications" aria-selected="${state.settingsTab === "notifications"}">${icons.bell}<span><strong>Notifications</strong><small>Messages to you</small></span></button>
               <button type="button" class="${state.settingsTab === "authentication" ? "active" : ""}" data-settings-tab="authentication" aria-selected="${state.settingsTab === "authentication"}">${icons.check}<span><strong>Authentication</strong><small>Login and OIDC</small></span></button>
               <button type="button" class="${state.settingsTab === "users" ? "active" : ""}" data-settings-tab="users" aria-selected="${state.settingsTab === "users"}">${icons.library}<span><strong>Users</strong><small>Accounts and roles</small></span></button>
             </nav>
@@ -552,13 +642,16 @@ function renderSettings() {
                   </div>
                 </section>
                 <section class="settings-card">
-                  <div class="settings-section-title"><strong>Queue and content</strong><small>Control cleanup and what appears in the library.</small></div>
+                  <div class="settings-section-title"><strong>Queue and content</strong><small>Control cleanup, disk space, and what appears in the library.</small></div>
                   <div class="folder-grid">
                     <label class="field-label" for="queue-retention-hours">Finished queue retention
                       <span class="retention-input"><input class="settings-input" id="queue-retention-hours" type="number" min="1" max="720" value="${escapeHtml(state.settings.queueRetentionHours)}"><small>hours</small></span>
                     </label>
                     <label class="field-label" for="monitor-interval-minutes">Background monitoring
                       <span class="retention-input"><input class="settings-input" id="monitor-interval-minutes" type="number" min="5" max="1440" value="${escapeHtml(state.settings.monitorIntervalMinutes)}"><small>minutes</small></span>
+                    </label>
+                    <label class="field-label" for="min-free-gb">Keep disk space free
+                      <span class="retention-input"><input class="settings-input" id="min-free-gb" type="number" min="0" max="100000" step="any" value="${escapeHtml(state.settings.minFreeGb)}"><small>GB, 0 to turn off</small></span>
                     </label>
                   </div>
                   <label class="settings-toggle compact">
@@ -596,6 +689,8 @@ function renderSettings() {
                   <div class="privacy-note"><span>${icons.check}</span><p>An import moves the file out of the download folder. Finished downloads can also be imported by hand on the Queue page. ReelFetch never adds or deletes titles in Sonarr or Radarr.</p></div>
                 </section>
               </section>
+
+              ${renderNotificationSettings()}
 
               <section class="settings-panel ${state.settingsTab === "authentication" ? "active" : ""}" data-settings-panel="authentication">
                 <div class="panel-heading"><h3>Authentication</h3><p>Choose how users sign in and configure the emergency local administrator.</p></div>
@@ -925,6 +1020,49 @@ function renderWaitingGroup([mediaId, jobs]) {
           </article>`;
 }
 
+function renderHolds() {
+  return state.holds.map((hold) => `
+        <div class="queue-hold" role="status">
+          <strong>${hold.type === "series" ? "Series" : "Movies"} are waiting for free disk space</strong>
+          <p>${hold.freeBytes === null ? "" : `${formatBytes(hold.freeBytes)} is free in ${escapeHtml(hold.folder)}. `}${hold.neededBytes ? `${escapeHtml(hold.title)} needs ${formatBytes(hold.neededBytes)}, and ` : ""}ReelFetch keeps ${formatBytes(hold.keepFreeBytes)} free. Downloads continue by themselves when there is room.</p>
+        </div>`).join("");
+}
+
+// Finished episodes of one series share a row, with a count for each outcome.
+function renderFinishedGroup([mediaId, jobs]) {
+  if (jobs.length === 1) return renderQueueItem(jobs[0]);
+  const key = `finished-${mediaId}`;
+  const expanded = state.queueExpanded.has(key);
+  const count = (matches) => jobs.filter(matches).length;
+  const outcomes = [
+    [count((job) => ["imported", "present"].includes(job.importStatus)), "imported"],
+    [count((job) => ["pending", "waiting"].includes(job.importStatus)), "to import"],
+    [count((job) => ["rejected", "skipped", "failed"].includes(job.importStatus)), "not imported"],
+    [count((job) => job.status === "cancelled"), "cancelled"]
+  ].filter(([amount]) => amount).map(([amount, label]) => `${amount} ${label}`).join(" · ");
+  const importable = canManageMonitoring() && jobs.some((job) => job.canImport);
+  return `
+          <article class="queue-group ${expanded ? "expanded" : ""}">
+            <div class="queue-row">
+              <button class="queue-expand" data-expand-queue="${escapeHtml(key)}" aria-expanded="${expanded}">
+                <span class="season-chevron">${icons.chevron}</span>
+                <span class="queue-title"><strong>${escapeHtml(jobs[0].parentTitle)}</strong><span>${jobs.length} episodes${outcomes ? ` · ${outcomes}` : ""}</span></span>
+              </button>
+              <span class="queue-actions">${importable ? queueButton("import", "Import series into Sonarr", "import", `data-media-id="${escapeHtml(mediaId)}"`) : ""}</span>
+            </div>
+            ${expanded ? `<div class="queue-episodes">${jobs.map((job) => renderQueueItem(job, { nested: true })).join("")}</div>` : ""}
+          </article>`;
+}
+
+function groupJobs(jobs) {
+  const groups = new Map();
+  for (const job of jobs) {
+    const key = job.type === "series" ? job.mediaId : job.id;
+    groups.set(key, [...(groups.get(key) || []), job]);
+  }
+  return [...groups];
+}
+
 function renderQueueSection(title, count, content, actions = "") {
   return `
         <section class="queue-section">
@@ -940,12 +1078,8 @@ function renderQueue() {
   const failed = withStatus("failed").reverse();
   const finished = withStatus("completed", "cancelled")
     .sort((left, right) => new Date(right.completedAt || right.finishedAt || 0) - new Date(left.completedAt || left.finishedAt || 0));
-  const groups = new Map();
-  for (const job of waiting) {
-    const key = job.type === "series" ? job.mediaId : job.id;
-    groups.set(key, [...(groups.get(key) || []), job]);
-  }
-  const visibleFinished = state.showAllFinished ? finished : finished.slice(0, 10);
+  const finishedGroups = groupJobs(finished);
+  const visibleFinished = state.showAllFinished ? finishedGroups : finishedGroups.slice(0, 10);
   const pausable = state.queue.some((job) => ["queued", "downloading"].includes(job.status));
   const waitingActions = [
     pausable && '<button data-queue-action="pause" data-all>Pause all</button>',
@@ -954,11 +1088,12 @@ function renderQueue() {
   ].filter(Boolean).join("");
   return `
     <section class="queue-page" id="queue-page">
+      ${renderHolds()}
       ${state.queue.length ? `
-        ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || `<p class="queue-none">${waiting.some((job) => job.status === "queued") ? "The next download starts in a few seconds." : "Nothing is downloading right now."}</p>`, waitingActions)}
+        ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || `<p class="queue-none">${waiting.some((job) => job.status === "queued" && !state.holds.some((hold) => hold.type === job.type)) ? "The next download starts in a few seconds." : "Nothing is downloading right now."}</p>`, waitingActions)}
         ${failed.length ? renderQueueSection("Failed", failed.length, failed.map((job) => renderQueueItem(job)).join(""), '<button data-queue-action="retry" data-failed>Retry all</button><button data-clear="failed">Clear failed</button>') : ""}
-        ${waiting.length ? renderQueueSection("Up next", waiting.length, [...groups].map(renderWaitingGroup).join("")) : ""}
-        ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map((job) => renderQueueItem(job)).join("")}${finished.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finished.length}`}</button>` : ""}`, `${canManageMonitoring() && finished.some((job) => job.canImport) ? '<button data-queue-action="import" data-all>Import all</button>' : ""}<button data-clear="completed,cancelled">Clear finished</button>`) : ""}`
+        ${waiting.length ? renderQueueSection("Up next", waiting.length, groupJobs(waiting).map(renderWaitingGroup).join("")) : ""}
+        ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map(renderFinishedGroup).join("")}${finishedGroups.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finishedGroups.length}`}</button>` : ""}`, `${canManageMonitoring() && finished.some((job) => job.canImport) ? '<button data-queue-action="import" data-all>Import all</button>' : ""}<button data-clear="completed,cancelled">Clear finished</button>`) : ""}`
       : `<div class="empty-state">${icons.queue}<h2>Your queue is empty</h2><p>Open a movie or series and choose Add to queue.</p><button class="secondary-button" data-view="library">Browse the library</button></div>`}
     </section>`;
 }
@@ -1088,6 +1223,7 @@ function bindEvents() {
   document.querySelector("#save-settings-tab")?.addEventListener("click", () => {
     saveSettings(null, { closeAfterSave: false, targetTab: pendingSettingsTab });
   });
+  document.querySelectorAll("[data-test-channel]").forEach((button) => button.addEventListener("click", () => testChannel(button)));
   document.querySelectorAll("[data-test-servarr]").forEach((button) => button.addEventListener("click", () => testServarr(button)));
   document.querySelector("#auth-mode")?.addEventListener("change", (event) => {
     document.querySelectorAll("[data-auth-fields]").forEach((section) => {
@@ -1464,6 +1600,7 @@ async function loadQueue() {
   const response = await fetch("/api/queue");
   const data = await response.json();
   state.queue = data.items || [];
+  state.holds = data.holds || [];
   updateQueue();
   updateDownloadStatus();
 }
@@ -1706,6 +1843,8 @@ async function saveSettings(event, options = {}) {
     [`${name}Import`, document.querySelector(`#${name}-import`)?.checked ?? state.settings[`${name}Import`]],
     [`${name}Path`, document.querySelector(`#${name}-path`)?.value ?? state.settings[`${name}Path`]]
   ]));
+  const minFreeGb = document.querySelector("#min-free-gb").value;
+  const notifications = readNotifications();
   const queueRetentionHours = Number(document.querySelector("#queue-retention-hours")?.value || 24);
   const monitorIntervalMinutes = Number(document.querySelector("#monitor-interval-minutes")?.value || 15);
   const saveButtons = document.querySelectorAll(".save-settings, #save-settings-tab");
@@ -1741,55 +1880,24 @@ async function saveSettings(event, options = {}) {
         radarrUrl,
         radarrApiKey,
         ...imports,
+        minFreeGb,
+        notifications,
         queueRetentionHours,
         monitorIntervalMinutes
       })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not save settings");
-    state.settings = {
-      playlistConfigured: data.playlistConfigured,
-      movieDownloadPath: data.movieDownloadPath,
-      seriesDownloadPath: data.seriesDownloadPath,
-      adultContentEnabled: data.adultContentEnabled,
-      authMode: data.authMode,
-      basicUsername: data.basicUsername,
-      basicPasswordConfigured: data.basicPasswordConfigured,
-      oidcIssuer: data.oidcIssuer,
-      oidcClientId: data.oidcClientId,
-      oidcClientSecretConfigured: data.oidcClientSecretConfigured,
-      oidcBaseUrl: data.oidcBaseUrl,
-      oidcForceLogin: data.oidcForceLogin,
-      oidcGroupsClaim: data.oidcGroupsClaim,
-      oidcAdminGroup: data.oidcAdminGroup,
-      oidcUserGroup: data.oidcUserGroup,
-      oidcUnmatchedRole: data.oidcUnmatchedRole,
-      sonarrUrl: data.sonarrUrl,
-      sonarrApiKeyConfigured: data.sonarrApiKeyConfigured,
-      radarrUrl: data.radarrUrl,
-      radarrApiKeyConfigured: data.radarrApiKeyConfigured,
-      sonarrImport: data.sonarrImport,
-      sonarrPath: data.sonarrPath,
-      radarrImport: data.radarrImport,
-      radarrPath: data.radarrPath,
-      queueRetentionHours: data.queueRetentionHours,
-      monitorIntervalMinutes: data.monitorIntervalMinutes
-    };
+    const { sourceChanged, signInAgain, ...settings } = data;
+    state.settings = settings;
     settingsDirty = false;
     pendingSettingsTab = null;
     state.settingsTab = targetTab || state.settingsTab;
     state.settingsOpen = !closeAfterSave;
     saved = true;
-    if (data.authMode === "oidc") {
-      window.location.assign("/auth/login");
-      return;
-    }
-    if (data.authMode === "basic") {
-      window.location.reload();
-      return;
-    }
-    if (data.authMode === "forms") {
-      window.location.assign("/auth/login");
+    if (signInAgain) {
+      if (["oidc", "forms"].includes(data.authMode)) window.location.assign("/auth/login");
+      else window.location.reload();
       return;
     }
     state.selected = null;
@@ -1818,6 +1926,10 @@ events.addEventListener("queue", (event) => {
   recordFinishedJobs(previous);
   updateQueue();
   updateDownloadStatus();
+});
+events.addEventListener("holds", (event) => {
+  state.holds = JSON.parse(event.data);
+  updateQueue();
 });
 events.addEventListener("progress", (event) => updateQueueProgress(JSON.parse(event.data)));
 events.addEventListener("library", (event) => {

@@ -31,6 +31,7 @@ All variables are optional.
 | `MAX_CONCURRENT_DOWNLOADS` | `2` | Downloads at the same time. Keep this within your provider's connection limit |
 | `CONNECTION_COOLDOWN_SECONDS` | `5` | Wait after a download stops early, before the next connection |
 | `DOWNLOAD_RETRY_SECONDS` | `5,15,30,60,120` | Wait before each automatic reconnect |
+| `NOTIFICATION_DELAY_SECONDS` | `30` | Time in which events are combined into one message |
 | `DOWNLOAD_DIR` | `/downloads` | Folder used for the storage indicator |
 | `DATA_DIR` | `data` in the app folder | Database folder |
 | `PORT` | `8787` | Port inside the container. The supplied health checks expect `8787` |
@@ -76,7 +77,7 @@ docker run -d \
   blacknl/reelfetch:latest
 ```
 
-Use `blacknl/reelfetch:1.1.0` instead of `latest` when you want to pin a
+Use `blacknl/reelfetch:1.2.0` instead of `latest` when you want to pin a
 specific release.
 
 ## Portainer
@@ -228,4 +229,5 @@ SQLite database on an unreliable network filesystem.
 | A resumed download starts from zero | The provider does not support resuming, or the file changed |
 | Sonarr or Radarr cannot see the files | Compare the mounts, and enter the path the app uses |
 | Sonarr or Radarr could not import a file | Give the app write access to the download folder, and check its log |
+| The queue waits for free disk space | Free some space, or lower **Keep disk space free** under **Settings → General** |
 | "No clear match" for an import | Add the title in Sonarr or Radarr, or match it under **Monitored** |

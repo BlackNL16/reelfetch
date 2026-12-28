@@ -198,6 +198,7 @@ test("hands finished episodes to Sonarr and reports the outcome", async (context
   for (const id of ids) await until(id, undefined);
   fs.renameSync(path.join(series, "Show", "Season 01", "S01E05 - Show S01E05.ts"), path.join(library, "105.ts"));
   sonarr.state.take(105);
+  fs.rmSync(path.join(series, "Show", "Season 01", "S01E09 - Show S01E09.ts"));
   sonarr.state.requests = 0;
   const commands = sonarr.state.imports.length;
   await api("POST", "/api/queue/actions", { action: "import", all: true });
@@ -207,4 +208,9 @@ test("hands finished episodes to Sonarr and reports the outcome", async (context
   assert.equal(sonarr.state.imports.length, commands + 1);
   assert.deepEqual(sonarr.state.imports.at(-1).files.map((file) => file.episodeIds[0]), [103, 104]);
   assert.ok(sonarr.state.requests <= 9, `${sonarr.state.requests} requests`);
+
+  // The emptied season and series folders are gone, and the download folder stays.
+  for (let attempt = 0; attempt < 100 && fs.existsSync(path.join(series, "Show")); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(fs.existsSync(path.join(series, "Show")), false);
+  assert.ok(fs.existsSync(series));
 });

@@ -22,6 +22,16 @@ class SqliteStore {
     this.db.exec("PRAGMA foreign_keys = ON");
     this.db.exec("PRAGMA busy_timeout = 5000");
     this.migrate();
+    // Added without a new schema version, so an older ReelFetch can still open
+    // the database and simply ignores this table.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_key TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        method TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
     this.importLegacyFiles(legacyFiles);
   }
 
@@ -286,6 +296,23 @@ class SqliteStore {
   deleteQueueJobs(ids) {
     const statement = this.db.prepare("DELETE FROM download_jobs WHERE id = ?");
     this.transaction(() => ids.forEach((id) => statement.run(id)));
+  }
+
+  loadSessions() {
+    return this.db.prepare("SELECT session_key AS key, user_id AS userId, method, expires_at AS expiresAt FROM sessions").all();
+  }
+
+  saveSession(key, session) {
+    this.db.prepare("INSERT OR REPLACE INTO sessions(session_key, user_id, method, expires_at) VALUES (?, ?, ?, ?)")
+      .run(key, session.userId, session.method, session.expiresAt);
+  }
+
+  deleteSession(key) {
+    this.db.prepare("DELETE FROM sessions WHERE session_key = ?").run(key);
+  }
+
+  deleteExpiredSessions(now) {
+    this.db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now);
   }
 
   checkpoint() {
