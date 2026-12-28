@@ -2,6 +2,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
+const { pipeline } = require("node:stream/promises");
 const { URL } = require("node:url");
 const {
   createHash,
@@ -222,6 +223,7 @@ function parseM3U(text) {
         title: episode.displayTitle,
         displayTitle: episode.displayTitle,
         group: episode.group,
+        isAdult: isAdultEntry(episode.group, episode.displayTitle),
         genres: [episode.group],
         logo: episode.logo,
         year: episode.year,
@@ -242,6 +244,49 @@ function parseM3U(text) {
   return [...movies, ...series].sort((a, b) => a.title.localeCompare(b.title));
 }
 
+// Identifies a stream without its host or credentials, e.g. "123.mkv".
+function sourceFileName(mediaUrl) {
+  try {
+    const name = path.posix.basename(new URL(mediaUrl).pathname);
+    return /\.[a-z0-9]{2,5}$/i.test(name) ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+// Movie IDs derive from the stream URL, so a new provider login or host changes
+// them. Reconnect monitored movies by title and year, using the file name to
+// separate duplicates. Ambiguous matches are left alone.
+function relinkMonitoredMovies(items, media) {
+  const movies = media.filter((item) => item.type === "movie");
+  const byId = new Map(movies.map((item) => [item.id, item]));
+  const linked = new Set(items.map((item) => item.mediaId).filter((id) => byId.has(id)));
+  let changed = false;
+  for (const item of items) {
+    if (item.type !== "movie") continue;
+    let match = byId.get(item.mediaId);
+    if (!match) {
+      const sameTitle = movies.filter((movie) => movie.title === item.sourceTitle
+        && (movie.year || null) === (item.sourceYear || null));
+      const sameFile = item.sourceFile
+        ? sameTitle.filter((movie) => sourceFileName(movie.items[0].url) === item.sourceFile)
+        : [];
+      const candidates = sameFile.length ? sameFile : sameTitle;
+      if (candidates.length !== 1 || linked.has(candidates[0].id)) continue;
+      match = candidates[0];
+      item.mediaId = match.id;
+      linked.add(match.id);
+      changed = true;
+    }
+    const sourceFile = sourceFileName(match.items[0].url);
+    if ((item.sourceFile || null) !== sourceFile) {
+      item.sourceFile = sourceFile;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 async function performLibraryRefresh() {
   if (!settings.playlistUrl) throw new Error("Playlist URL is not configured");
   const response = await fetch(settings.playlistUrl, {
@@ -257,6 +302,7 @@ async function performLibraryRefresh() {
     sourceConfigured: true,
     itemCount: library.length
   };
+  if (relinkMonitoredMovies(monitored, library)) await saveMonitored();
   await reconcileMonitoredDownloads();
   broadcast("library", libraryMeta);
   return library;
@@ -1061,6 +1107,7 @@ async function monitorMedia(mediaId, options = {}) {
       type: media.type,
       sourceTitle: media.title,
       sourceYear: media.year,
+      sourceFile: media.type === "movie" ? sourceFileName(media.items[0].url) : null,
       enabled: true,
       autoDownload: options.autoDownload === true,
       metadataState: "m3u-only",
@@ -1234,7 +1281,8 @@ function publicMedia(item, includeItems = false) {
     monitored: Boolean(monitoredItem?.enabled),
     metadataState: monitoredItem?.metadataState || null
   };
-  if (includeItems) summary.items = item.items;
+  // Stream URLs can contain provider credentials, so they stay on the server.
+  if (includeItems) summary.items = item.items.map(({ url, ...rest }) => rest);
   return summary;
 }
 
@@ -1267,30 +1315,32 @@ async function downloadJob(job) {
     if (!response.ok || !response.body) throw new Error(`Download failed with ${response.status}`);
     job.totalBytes = Number(response.headers.get("content-length")) || null;
     const output = fs.createWriteStream(partial);
-    const reader = response.body.getReader();
+    // Stop the network read as soon as the disk write fails.
+    output.once("error", () => controller.abort());
     let lastUpdate = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (job.cancelRequested) {
-        await reader.cancel();
-        throw new Error("Cancelled");
-      }
-      if (!output.write(Buffer.from(value))) await new Promise((resolve) => output.once("drain", resolve));
-      job.downloadedBytes += value.byteLength;
-      const now = Date.now();
-      if (now - lastUpdate > 750) {
-        const elapsed = Math.max(1, (now - new Date(job.startedAt).getTime()) / 1000);
-        job.speed = Math.round(job.downloadedBytes / elapsed);
-        sendQueue();
-        if (!job.lastPersistedAt || now - job.lastPersistedAt > 5000) {
-          job.lastPersistedAt = now;
-          persistQueueJob(job);
+    await pipeline(async function* readWithProgress() {
+      for await (const value of response.body) {
+        if (job.cancelRequested) throw new Error("Cancelled");
+        job.downloadedBytes += value.byteLength;
+        const now = Date.now();
+        if (now - lastUpdate > 750) {
+          const elapsed = Math.max(1, (now - new Date(job.startedAt).getTime()) / 1000);
+          job.speed = Math.round(job.downloadedBytes / elapsed);
+          broadcast("progress", {
+            id: job.id,
+            downloadedBytes: job.downloadedBytes,
+            totalBytes: job.totalBytes,
+            speed: job.speed
+          });
+          if (!job.lastPersistedAt || now - job.lastPersistedAt > 5000) {
+            job.lastPersistedAt = now;
+            persistQueueJob(job);
+          }
+          lastUpdate = now;
         }
-        lastUpdate = now;
+        yield value;
       }
-    }
-    await new Promise((resolve, reject) => output.end((error) => error ? reject(error) : resolve()));
+    }, output);
     if (job.force) await fsp.rm(target, { force: true });
     await fsp.rename(partial, target);
     job.status = "completed";
@@ -1367,9 +1417,13 @@ function shouldQueueDownload({ force = false, active = false, completed = false,
 }
 
 function hasActiveQueueItem(media, item) {
-  return queue.some((job) => job.mediaId === media.id
-    && job.item.id === item.id
-    && ["queued", "downloading"].includes(job.status));
+  const movieTarget = media.type === "movie"
+    ? targetFor({ type: media.type, parentTitle: media.title, item })
+    : null;
+  // Movie IDs can change with the stream URL, so also compare destinations.
+  return queue.some((job) => ["queued", "downloading"].includes(job.status)
+    && ((job.mediaId === media.id && job.item.id === item.id)
+      || (movieTarget && job.type === "movie" && targetFor(job) === movieTarget)));
 }
 
 async function hasExistingDownload(media, item) {
@@ -1716,6 +1770,10 @@ const server = http.createServer(async (request, response) => {
     const currentUser = auth.user;
 
     if ((parsed.pathname === "/api/settings" || parsed.pathname.startsWith("/api/users"))
+      && currentUser?.role !== "admin") {
+      return json(response, 403, { error: "Administrator access required" });
+    }
+    if (request.method !== "GET" && parsed.pathname.startsWith("/api/monitored")
       && currentUser?.role !== "admin") {
       return json(response, 403, { error: "Administrator access required" });
     }
@@ -2134,6 +2192,7 @@ if (require.main === module) {
 
 module.exports = {
   parseM3U,
+  relinkMonitoredMovies,
   classifyEntry,
   episodeInfo,
   sanitizeName,

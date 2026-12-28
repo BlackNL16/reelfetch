@@ -54,8 +54,10 @@ ReelFetch supports four authentication modes:
 
 ReelFetch persists multiple users in SQLite:
 
-- **Admin** users can manage settings, authentication, users, and roles.
-- **User** accounts can browse the library and queue downloads.
+- **Admin** users can manage settings, authentication, users, roles, and
+  monitored titles.
+- **User** accounts can browse the library, view monitored titles, and queue
+  downloads.
 
 OIDC users are created automatically after their first successful sign-in.
 Their role is recalculated at every login using the configured groups claim,
@@ -95,6 +97,9 @@ Automatic matches can be removed or replaced from the title inspector and the
 **Monitored** view. A manual match is pinned to its TMDB or TVDB identity during
 later refreshes. An explicitly unmatched title remains M3U-only until a new
 match is selected.
+
+If the provider login or host changes, monitored movies are reconnected at the
+next playlist refresh by title and year. Ambiguous matches are left unlinked.
 
 Automatic downloading is disabled by default for every monitored title. When
 enabled explicitly, ReelFetch queues available files that are not already in

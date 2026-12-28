@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   parseM3U,
+  relinkMonitoredMovies,
   classifyEntry,
   episodeInfo,
   sanitizeName,
@@ -69,6 +70,37 @@ test("detects adult content from groups and titles without broad false positives
   assert.equal(isAdultEntry("Drama", "Sex Education"), false);
   assert.equal(isAdultEntry("Action", "The Adult in the Room"), false);
   assert.equal(isAdultEntry("Comedy", "Normal Movie"), false);
+});
+
+test("carries the adult flag onto grouped series", () => {
+  const result = parseM3U(`#EXTM3U
+#EXTINF:-1 group-title="XXX Series",Hidden Show S01E01
+http://example.test/series/1.mkv
+#EXTINF:-1 group-title="Series",Normal Show S01E01
+http://example.test/series/2.mkv`);
+  assert.equal(result.find((item) => item.title === "Hidden Show").isAdult, true);
+  assert.equal(result.find((item) => item.title === "Normal Show").isAdult, false);
+});
+
+test("relinks monitored movies after the stream URL changes", () => {
+  const playlist = (login, extra = "") => parseM3U(`#EXTM3U
+#EXTINF:-1 group-title="Movies",Example Movie (2024)
+http://example.test/movie/${login}/1.mkv
+${extra}`);
+  const duplicate = `#EXTINF:-1 group-title="Movies 4K",Example Movie (2024)
+http://example.test/movie/new/2.mkv`;
+  const item = { type: "movie", mediaId: playlist("old")[0].id, sourceTitle: "Example Movie (2024)", sourceYear: 2024 };
+  assert.equal(relinkMonitoredMovies([item], playlist("old")), true);
+  assert.equal(item.sourceFile, "1.mkv");
+  assert.equal(relinkMonitoredMovies([item], playlist("old")), false);
+
+  const changed = playlist("new", duplicate);
+  assert.equal(relinkMonitoredMovies([item], changed), true);
+  assert.equal(changed.find((movie) => movie.id === item.mediaId).items[0].url, "http://example.test/movie/new/1.mkv");
+
+  const ambiguous = { type: "movie", mediaId: "gone", sourceTitle: "Example Movie (2024)", sourceYear: 2024 };
+  assert.equal(relinkMonitoredMovies([ambiguous], changed), false);
+  assert.equal(ambiguous.mediaId, "gone");
 });
 
 test("selects individual episodes before falling back to seasons", () => {

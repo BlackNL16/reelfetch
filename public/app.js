@@ -130,6 +130,10 @@ function monitoredFor(mediaId) {
   return state.monitored.find((item) => item.mediaId === mediaId) || null;
 }
 
+function canManageMonitoring() {
+  return state.auth.user?.role === "admin";
+}
+
 function queueCount() {
   return state.queue.filter((job) => ["queued", "downloading"].includes(job.status)).length;
 }
@@ -173,14 +177,12 @@ function render() {
           <button class="nav-item ${activeNav === "library" ? "active" : ""}" data-nav="library">${icons.library}<span>Library</span></button>
           <button class="nav-item ${activeNav === "movie" ? "active" : ""}" data-type-link="movie">${icons.movie}<span>Movies</span><small>${movies}</small></button>
           <button class="nav-item ${activeNav === "series" ? "active" : ""}" data-type-link="series">${icons.series}<span>Series</span><small>${seriesCount}</small></button>
-          <button class="nav-item ${activeNav === "queue" ? "active" : ""}" data-scroll-queue="queue">${icons.queue}<span>Queue</span><small>${queueCount()}</small></button>
+          <button class="nav-item ${activeNav === "queue" ? "active" : ""}" data-scroll-queue="queue">${icons.queue}<span>Queue</span><small id="queue-count">${queueCount()}</small></button>
           <button class="nav-item ${activeNav === "monitor" ? "active" : ""}" data-nav="monitor">${icons.activity}<span>Monitored</span><small>${monitoredCount}</small></button>
           ${state.auth.user?.role === "admin" ? `<button class="nav-item settings-link ${activeNav === "settings" ? "active" : ""}" id="open-settings">${icons.settings}<span>Settings</span></button>` : ""}
         </nav>
-        <div class="sidebar-foot">
-          ${renderStorage()}
-          <div class="server-line"><span class="status-dot ${state.meta.error ? "error" : ""}"></span><span>${state.meta.error ? "Source unavailable" : "Server online"}</span></div>
-          <small>${state.meta.refreshedAt ? `Synced ${new Date(state.meta.refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting for first sync"}</small>
+        <div class="sidebar-foot" id="sidebar-foot">
+          ${renderSidebarFoot()}
         </div>
       </aside>
 
@@ -198,11 +200,7 @@ function render() {
         </header>
         ${renderMobileStorage()}
 
-        ${state.meta.error ? `
-          <div class="notice">
-            <div><strong>Could not reach the playlist source.</strong><span>${escapeHtml(state.meta.error)}${state.usingDemo ? " Preview data is shown so you can still explore the interface." : ""}</span></div>
-            <button id="notice-refresh">Try again</button>
-          </div>` : ""}
+        <div id="source-notice">${renderSourceNotice()}</div>
 
         ${monitoringView ? renderMonitoredWorkspace() : `<section class="workspace">
           <div class="library-panel">
@@ -249,6 +247,24 @@ function render() {
     ${state.matchDialog ? renderMatchDialog() : ""}`;
 
   bindEvents();
+}
+
+function renderSidebarFoot() {
+  return `
+          ${renderStorage()}
+          <div class="server-line"><span class="status-dot ${state.meta.error ? "error" : ""}"></span><span>${state.meta.error ? "Source unavailable" : "Server online"}</span></div>
+          <small>${state.meta.refreshedAt ? `Synced ${new Date(state.meta.refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting for first sync"}</small>
+  `;
+}
+
+function renderSourceNotice() {
+  return `
+        ${state.meta.error ? `
+          <div class="notice">
+            <div><strong>Could not reach the playlist source.</strong><span>${escapeHtml(state.meta.error)}${state.usingDemo ? " Preview data is shown so you can still explore the interface." : ""}</span></div>
+            <button id="notice-refresh">Try again</button>
+          </div>` : ""}
+  `;
 }
 
 function renderStorage() {
@@ -475,8 +491,8 @@ function renderInspector(item) {
       <p class="synopsis">${metadata?.overview ? escapeHtml(metadata.overview) : item.type === "series"
         ? `Select complete seasons or open a season to choose individual episodes.`
         : `Download this title directly from your private media source into the configured movie folder.`}</p>
-      <button class="monitor-button ${monitoredItem ? "is-monitored" : ""}" id="toggle-monitor" ${state.monitoringId === item.id ? "disabled" : ""}>${icons.activity}<span>${state.monitoringId === item.id ? "Matching metadata…" : monitoredItem ? "Stop monitoring" : "Monitor this title"}</span></button>
-      ${monitoredItem ? `
+      ${canManageMonitoring() ? `<button class="monitor-button ${monitoredItem ? "is-monitored" : ""}" id="toggle-monitor" ${state.monitoringId === item.id ? "disabled" : ""}>${icons.activity}<span>${state.monitoringId === item.id ? "Matching metadata…" : monitoredItem ? "Stop monitoring" : "Monitor this title"}</span></button>` : ""}
+      ${monitoredItem && canManageMonitoring() ? `
         <div class="match-actions">
           <button data-open-match="${monitoredItem.id}">${icons.search}<span>${metadata ? "Change metadata match" : "Match metadata"}</span></button>
           ${metadata ? `<button class="danger-link" data-unmatch="${monitoredItem.id}">${icons.close}<span>Unmatch</span></button>` : ""}
@@ -503,7 +519,7 @@ function renderMonitoredWorkspace() {
     <section class="monitored-workspace">
       <header class="monitored-header">
         <div><h2>Wanted and monitored</h2><p>SkyHook enriches matches when available. Cached and M3U-only titles remain active.</p></div>
-        <button class="secondary-button" id="refresh-monitored">Refresh metadata</button>
+        ${canManageMonitoring() ? '<button class="secondary-button" id="refresh-monitored">Refresh metadata</button>' : ""}
       </header>
       <div class="monitored-list">
         ${state.monitored.length ? state.monitored.map((item) => {
@@ -523,18 +539,18 @@ function renderMonitoredWorkspace() {
                 ${item.lastError ? `<em>${escapeHtml(item.lastError)}</em>` : ""}
               </div>
               <div class="download-policy">
-                <label class="auto-download-toggle"><input type="checkbox" data-auto-download="${item.id}" ${item.autoDownload ? "checked" : ""}><span></span><small>All available</small></label>
-                <label class="auto-download-toggle ${item.servarrAvailable && item.metadata ? "" : "is-disabled"}" title="${!item.metadata ? "Pin a metadata match first" : !item.servarrAvailable ? `Configure ${item.type === "series" ? "Sonarr" : "Radarr"} in Settings` : ""}"><input type="checkbox" data-servarr-sync="${item.id}" ${item.servarrSync ? "checked" : ""} ${item.servarrAvailable && item.metadata ? "" : "disabled"}><span></span><small>${item.type === "series" ? "Sonarr wanted" : "Radarr wanted"}</small></label>
+                <label class="auto-download-toggle"><input type="checkbox" data-auto-download="${item.id}" ${item.autoDownload ? "checked" : ""} ${canManageMonitoring() ? "" : "disabled"}><span></span><small>All available</small></label>
+                <label class="auto-download-toggle ${item.servarrAvailable && item.metadata ? "" : "is-disabled"}" title="${!item.metadata ? "Pin a metadata match first" : !item.servarrAvailable ? `Configure ${item.type === "series" ? "Sonarr" : "Radarr"} in Settings` : ""}"><input type="checkbox" data-servarr-sync="${item.id}" ${item.servarrSync ? "checked" : ""} ${canManageMonitoring() && item.servarrAvailable && item.metadata ? "" : "disabled"}><span></span><small>${item.type === "series" ? "Sonarr wanted" : "Radarr wanted"}</small></label>
                 ${item.servarrSync ? `<em class="servarr-state ${item.servarrStatus === "error" ? "error" : ""}">${escapeHtml(item.servarrLastError || item.servarrStatus || "Waiting for check")}</em>` : ""}
               </div>
-              <div class="monitored-actions">
+              <div class="monitored-actions">${canManageMonitoring() ? `
                 <button data-open-match="${item.id}" title="${item.metadata ? "Change metadata match" : "Match metadata"}">${icons.search}</button>
                 ${item.metadata ? `<button data-unmatch="${item.id}" title="Unmatch metadata">${icons.close}</button>` : ""}
                 <button data-refresh-monitor="${item.id}" title="Refresh metadata">${icons.refresh}</button>
-                <button data-remove-monitor="${item.id}" title="Stop monitoring">${icons.close}</button>
+                <button data-remove-monitor="${item.id}" title="Stop monitoring">${icons.close}</button>` : ""}
               </div>
             </article>`;
-        }).join("") : `<div class="monitored-empty">${icons.activity}<h2>Nothing monitored yet</h2><p>Open a movie or series and choose Monitor this title.</p></div>`}
+        }).join("") : `<div class="monitored-empty">${icons.activity}<h2>Nothing monitored yet</h2><p>${canManageMonitoring() ? "Open a movie or series and choose Monitor this title." : "An administrator can add titles to monitor."}</p></div>`}
       </div>
     </section>`;
 }
@@ -607,29 +623,94 @@ function renderSeason(item, season, selectedIds) {
     </section>`;
 }
 
+function isActiveJob(job) {
+  return ["queued", "downloading"].includes(job.status);
+}
+
+// Running downloads first, then the next ones in line, then the latest finished.
+function visibleQueueJobs() {
+  const running = state.queue.filter((job) => job.status === "downloading");
+  const waiting = state.queue.filter((job) => job.status === "queued");
+  const finished = state.queue.filter((job) => !isActiveJob(job)).reverse();
+  return [...running, ...[...waiting, ...finished].slice(0, Math.max(0, 6 - running.length))];
+}
+
+function queueProgress(job) {
+  if (job.totalBytes) return Math.min(100, job.downloadedBytes / job.totalBytes * 100);
+  if (job.status === "completed") return 100;
+  return job.status === "downloading" ? 7 : 0;
+}
+
+function queueStats(job) {
+  return `<span>${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` / ${formatBytes(job.totalBytes)}` : ""}</span><span>${job.speed ? `${formatBytes(job.speed)}/s` : job.status}</span>`;
+}
+
 function renderQueue() {
-  const jobs = state.queue.slice().reverse().slice(0, 6);
+  const jobs = visibleQueueJobs();
   const active = state.queue.filter((job) => job.status === "downloading").length;
-  const finished = state.queue.filter((job) => !["queued", "downloading"].includes(job.status)).length;
+  const waiting = state.queue.filter((job) => job.status === "queued").length;
+  const finished = state.queue.length - active - waiting;
+  const hiddenWaiting = waiting - jobs.filter((job) => job.status === "queued").length;
+  const summary = [active && `${active} active`, waiting && `${waiting} waiting`].filter(Boolean).join(" · ");
   return `
     <section class="queue-panel" id="queue-panel">
-      <div class="queue-heading"><div><h3>Download queue</h3><span>${active ? `${active} active` : `${state.queue.length} items`}</span></div>${finished ? `<button id="clear-finished">Clear finished</button>` : icons.queue}</div>
+      <div class="queue-heading"><div><h3>Download queue</h3><span>${summary || `${state.queue.length} items`}</span></div>${finished ? `<button id="clear-finished">Clear finished</button>` : icons.queue}</div>
       <div class="queue-list">
         ${!jobs.length ? `<div class="queue-empty">${icons.folder}<p>Your queue is quiet.</p><small>Add a movie or series to begin.</small></div>` : ""}
-        ${jobs.map((job) => {
-          const progress = job.totalBytes ? Math.min(100, job.downloadedBytes / job.totalBytes * 100) : job.status === "completed" ? 100 : 7;
-          return `
-            <article class="queue-item">
+        ${jobs.map((job) => `
+            <article class="queue-item" data-job="${job.id}">
               <div class="queue-row">
                 <div><strong>${escapeHtml(job.parentTitle)}</strong><small>${job.type === "series" && job.season ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}` : escapeHtml(job.status)}</small></div>
-                ${["queued", "downloading"].includes(job.status) ? `<button data-remove-job="${job.id}" title="Cancel">${icons.close}</button>` : `<span class="job-state ${job.status}">${job.status}</span>`}
+                ${isActiveJob(job) ? `<button data-remove-job="${job.id}" title="Cancel">${icons.close}</button>` : `<span class="job-state ${job.status}">${job.status}</span>`}
               </div>
-              <div class="progress"><span style="width:${progress}%"></span></div>
-              <div class="queue-stats"><span>${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` / ${formatBytes(job.totalBytes)}` : ""}</span><span>${job.speed ? `${formatBytes(job.speed)}/s` : job.status}</span></div>
-            </article>`;
-        }).join("")}
+              <div class="progress"><span style="width:${queueProgress(job)}%"></span></div>
+              <div class="queue-stats">${queueStats(job)}</div>
+            </article>`).join("")}
+        ${hiddenWaiting > 0 ? `<p class="queue-more">${hiddenWaiting} more waiting</p>` : ""}
       </div>
     </section>`;
+}
+
+// Live updates patch only their own part of the page. A full render() would
+// reset scrolling, open menus, and text being typed.
+function updateQueue() {
+  const count = document.querySelector("#queue-count");
+  if (count) count.textContent = queueCount();
+  const panel = document.querySelector("#queue-panel");
+  if (!panel) return;
+  panel.outerHTML = renderQueue();
+  bindQueueEvents();
+}
+
+function updateQueueProgress(progress) {
+  const job = state.queue.find((candidate) => candidate.id === progress.id);
+  if (!job) return;
+  Object.assign(job, progress);
+  const row = document.querySelector(`[data-job="${job.id}"]`);
+  if (!row) return;
+  row.querySelector(".progress span").style.width = `${queueProgress(job)}%`;
+  row.querySelector(".queue-stats").innerHTML = queueStats(job);
+}
+
+function updateSourceStatus() {
+  const footer = document.querySelector("#sidebar-foot");
+  if (footer) footer.innerHTML = renderSidebarFoot();
+  const notice = document.querySelector("#source-notice");
+  if (notice) notice.innerHTML = renderSourceNotice();
+  bindNoticeEvents();
+}
+
+function bindNoticeEvents() {
+  document.querySelector("#notice-refresh")?.addEventListener("click", refreshLibrary);
+}
+
+function bindQueueEvents() {
+  document.querySelectorAll("[data-remove-job]").forEach((button) => button.addEventListener("click", async () => {
+    await fetch(`/api/queue/${button.dataset.removeJob}`, { method: "DELETE" });
+  }));
+  document.querySelector("#clear-finished")?.addEventListener("click", async () => {
+    await fetch("/api/queue/finished", { method: "DELETE" });
+  });
 }
 
 function bindEvents() {
@@ -670,7 +751,7 @@ function bindEvents() {
     await loadMediaDetails(button.dataset.media);
   }));
   document.querySelector("#refresh")?.addEventListener("click", refreshLibrary);
-  document.querySelector("#notice-refresh")?.addEventListener("click", refreshLibrary);
+  bindNoticeEvents();
   document.querySelectorAll("[data-scroll-queue]").forEach((button) => button.addEventListener("click", () => {
     state.activeNav = button.dataset.scrollQueue;
     render();
@@ -784,12 +865,7 @@ function bindEvents() {
   }));
   document.querySelectorAll("[data-refresh-monitor]").forEach((button) => button.addEventListener("click", () => refreshMonitored(button.dataset.refreshMonitor)));
   document.querySelectorAll("[data-remove-monitor]").forEach((button) => button.addEventListener("click", () => removeMonitored(button.dataset.removeMonitor)));
-  document.querySelectorAll("[data-remove-job]").forEach((button) => button.addEventListener("click", async () => {
-    await fetch(`/api/queue/${button.dataset.removeJob}`, { method: "DELETE" });
-  }));
-  document.querySelector("#clear-finished")?.addEventListener("click", async () => {
-    await fetch("/api/queue/finished", { method: "DELETE" });
-  });
+  bindQueueEvents();
 }
 
 function closeSettings() {
@@ -862,6 +938,7 @@ async function refreshLibrary() {
     state.library = data.items;
     state.meta = data.meta;
     state.usingDemo = false;
+    await loadMonitored();
   } catch (error) {
     state.meta.error = error.message;
   } finally {
@@ -1259,11 +1336,12 @@ async function saveSettings(event, options = {}) {
 const events = new EventSource("/api/events");
 events.addEventListener("queue", (event) => {
   state.queue = JSON.parse(event.data);
-  render();
+  updateQueue();
 });
+events.addEventListener("progress", (event) => updateQueueProgress(JSON.parse(event.data)));
 events.addEventListener("library", (event) => {
   state.meta = { ...state.meta, ...JSON.parse(event.data) };
-  render();
+  updateSourceStatus();
 });
 
 render();
