@@ -129,7 +129,9 @@ test("persists queue jobs and their lifecycle state", (context) => {
   store.saveQueueJob({ ...job, status: "downloading", downloadedBytes: 1024 });
   assert.equal(store.loadQueueJobs()[0].downloadedBytes, 1024);
   assert.equal(store.loadQueueJobs()[0].status, "downloading");
-  store.deleteQueueJob(job.id);
+  store.saveQueueJobs([{ ...job, status: "paused" }, { ...job, id: "job-two" }]);
+  assert.deepEqual(store.loadQueueJobs().map((item) => item.status), ["paused", "queued"]);
+  store.deleteQueueJobs([job.id, "job-two"]);
   assert.equal(store.loadQueueJobs().length, 0);
   store.checkpoint();
   store.close();

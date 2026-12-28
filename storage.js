@@ -279,12 +279,13 @@ class SqliteStore {
     `).run(job.id, job.status, job.createdAt || now, now, JSON.stringify(job));
   }
 
-  deleteQueueJob(id) {
-    this.db.prepare("DELETE FROM download_jobs WHERE id = ?").run(id);
+  saveQueueJobs(jobs) {
+    this.transaction(() => jobs.forEach((job) => this.saveQueueJob(job)));
   }
 
-  deleteFinishedQueueJobs() {
-    this.db.prepare("DELETE FROM download_jobs WHERE status NOT IN ('queued', 'downloading')").run();
+  deleteQueueJobs(ids) {
+    const statement = this.db.prepare("DELETE FROM download_jobs WHERE id = ?");
+    this.transaction(() => ids.forEach((id) => statement.run(id)));
   }
 
   checkpoint() {

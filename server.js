@@ -71,6 +71,8 @@ const OIDC_UNMATCHED_ROLES = new Set(["deny", "user"]);
 const SKYHOOK_TIMEOUT = 15000;
 const SERVARR_TIMEOUT = 15000;
 const MAX_DOWNLOAD_HISTORY = 50000;
+const RESUME_OVERLAP = 1024 * 1024;
+const ACTIVE_JOB_STATUSES = new Set(["queued", "downloading", "paused"]);
 let refreshPromise = null;
 let monitorTimer = null;
 let cleanupTimer = null;
@@ -455,7 +457,6 @@ async function loadQueueJobs() {
     if (job.status === "downloading") {
       job.status = "queued";
       job.startedAt = null;
-      job.downloadedBytes = 0;
       job.speed = 0;
       job.recoveredAt = new Date().toISOString();
       job.recoveryNote = "Requeued after ReelFetch restarted";
@@ -463,6 +464,7 @@ async function loadQueueJobs() {
     }
     queue.push(job);
   }
+  sortQueue();
   cleanupFinishedQueue();
 }
 
@@ -1238,7 +1240,7 @@ async function recordCompletedDownload(media, item, details = {}) {
 }
 
 function publicJob(job) {
-  const { item, ...rest } = job;
+  const { item, resume, ...rest } = job;
   return { ...rest, mediaTitle: item.title, season: item.season, episode: item.episode };
 }
 
@@ -1247,22 +1249,16 @@ function queueSnapshot() {
 }
 
 function queueJobExpired(job, now = Date.now(), retentionHours = settings.queueRetentionHours) {
-  if (["queued", "downloading"].includes(job.status)) return false;
+  if (ACTIVE_JOB_STATUSES.has(job.status)) return false;
   const finishedAt = job.completedAt || job.finishedAt || job.createdAt;
   return now - new Date(finishedAt).getTime() >= retentionHours * 60 * 60 * 1000;
 }
 
 function cleanupFinishedQueue(now = Date.now()) {
-  let changed = false;
-  for (let index = queue.length - 1; index >= 0; index -= 1) {
-    const job = queue[index];
-    if (!queueJobExpired(job, now)) continue;
-    queue.splice(index, 1);
-    store.deleteQueueJob(job.id);
-    changed = true;
-  }
-  if (changed) sendQueue();
-  return changed;
+  const expired = queue.filter((job) => queueJobExpired(job, now));
+  removeQueueJobs(expired);
+  if (expired.length) sendQueue();
+  return expired.length > 0;
 }
 
 function publicMedia(item, includeItems = false) {
@@ -1295,6 +1291,50 @@ function sendQueue() {
   broadcast("queue", queueSnapshot());
 }
 
+const DOWNLOAD_HEADERS = { "user-agent": "ReelFetch/1.0", "accept-encoding": "identity" };
+
+function sameWhenKnown(left, right) {
+  return !left || !right || left === right;
+}
+
+// Continues a partial file when the server proves it still has the same file.
+// Anything else starts again from byte zero.
+async function openDownload(job, partial, signal) {
+  if (job.resume && job.resume.file !== partial) await removePartial(job);
+  const { total = null, etag = null, lastModified = null } = job.resume || {};
+  const size = job.resume ? await fsp.stat(partial).then((stats) => stats.size, () => 0) : 0;
+  // Rewrite the tail, which may not have reached the disk before a crash.
+  const offset = Math.max(0, size - RESUME_OVERLAP);
+  const validator = etag && !etag.startsWith("W/") ? etag : lastModified;
+  if (offset > 0 && (validator || total)) {
+    const response = await fetch(job.item.url, {
+      headers: { ...DOWNLOAD_HEADERS, range: `bytes=${offset}-`, ...(validator ? { "if-range": validator } : {}) },
+      signal
+    });
+    if (response.status === 200) return { response, offset: 0 };
+    const range = (response.headers.get("content-range") || "").match(/^bytes (\d+)-\d+\/(\d+)$/);
+    if (response.status === 206 && range && Number(range[1]) === offset
+      && sameWhenKnown(total, Number(range[2]))
+      && sameWhenKnown(etag, response.headers.get("etag"))
+      && sameWhenKnown(lastModified, response.headers.get("last-modified"))) {
+      return { response, offset, total: Number(range[2]) };
+    }
+    await response.body?.cancel();
+    if (![206, 416].includes(response.status)) throw new Error(`Download failed with ${response.status}`);
+  }
+  return { response: await fetch(job.item.url, { headers: DOWNLOAD_HEADERS, signal }), offset: 0 };
+}
+
+async function removePartial(job) {
+  const file = job.resume?.file;
+  delete job.resume;
+  if (!file) return;
+  const shared = queue.some((other) => other !== job
+    && ACTIVE_JOB_STATUSES.has(other.status)
+    && `${targetFor(other)}.part` === file);
+  if (!shared) await fsp.rm(file, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+}
+
 async function downloadJob(job) {
   job.status = "downloading";
   job.startedAt = new Date().toISOString();
@@ -1306,26 +1346,41 @@ async function downloadJob(job) {
   const partial = `${target}.part`;
   const controller = new AbortController();
   downloadControllers.set(job.id, controller);
+  let writeFailed = false;
   try {
     await fsp.mkdir(path.dirname(target), { recursive: true });
-    const response = await fetch(job.item.url, {
-      headers: { "user-agent": "ReelFetch/1.0" },
-      signal: AbortSignal.any([AbortSignal.timeout(4 * 60 * 60 * 1000), controller.signal])
-    });
+    const { response, offset, total } = await openDownload(
+      job,
+      partial,
+      AbortSignal.any([AbortSignal.timeout(4 * 60 * 60 * 1000), controller.signal])
+    );
     if (!response.ok || !response.body) throw new Error(`Download failed with ${response.status}`);
-    job.totalBytes = Number(response.headers.get("content-length")) || null;
-    const output = fs.createWriteStream(partial);
+    const encoded = Boolean(response.headers.get("content-encoding"));
+    job.totalBytes = total || (encoded ? null : Number(response.headers.get("content-length")) || null);
+    job.downloadedBytes = offset;
+    job.resume = {
+      file: partial,
+      total: job.totalBytes,
+      etag: response.headers.get("etag"),
+      lastModified: response.headers.get("last-modified")
+    };
+    persistQueueJob(job);
+    const output = fs.createWriteStream(partial, offset ? { flags: "r+", start: offset } : {});
     // Stop the network read as soon as the disk write fails.
-    output.once("error", () => controller.abort());
+    output.once("error", () => {
+      if (!controller.signal.aborted) writeFailed = true;
+      controller.abort();
+    });
+    const transferStartedAt = Date.now();
     let lastUpdate = 0;
     await pipeline(async function* readWithProgress() {
       for await (const value of response.body) {
-        if (job.cancelRequested) throw new Error("Cancelled");
+        if (job.cancelRequested || job.pauseRequested) throw new Error("Stopped");
         job.downloadedBytes += value.byteLength;
         const now = Date.now();
         if (now - lastUpdate > 750) {
-          const elapsed = Math.max(1, (now - new Date(job.startedAt).getTime()) / 1000);
-          job.speed = Math.round(job.downloadedBytes / elapsed);
+          const elapsed = Math.max(1, (now - transferStartedAt) / 1000);
+          job.speed = Math.round((job.downloadedBytes - offset) / elapsed);
           broadcast("progress", {
             id: job.id,
             downloadedBytes: job.downloadedBytes,
@@ -1341,11 +1396,12 @@ async function downloadJob(job) {
         yield value;
       }
     }, output);
+    if (job.totalBytes && job.downloadedBytes !== job.totalBytes) throw new Error("The download ended before the file was complete");
     if (job.force) await fsp.rm(target, { force: true });
     await fsp.rename(partial, target);
+    delete job.resume;
     job.status = "completed";
     job.completedAt = new Date().toISOString();
-    job.speed = 0;
     const media = library.find((item) => item.id === job.mediaId) || {
       id: job.mediaId,
       type: job.type,
@@ -1363,25 +1419,100 @@ async function downloadJob(job) {
       console.error("Could not persist completed download history:", historyError);
     }
   } catch (error) {
-    await fsp.rm(partial, { force: true }).catch(() => {});
-    if (shuttingDown) {
+    if (job.cancelRequested) {
+      job.status = "cancelled";
+      job.finishedAt = new Date().toISOString();
+      await removePartial(job);
+    } else if (job.pauseRequested) {
+      job.status = "paused";
+    } else if (shuttingDown) {
       job.status = "queued";
-      job.startedAt = null;
-      job.downloadedBytes = 0;
-      job.speed = 0;
       job.recoveryNote = "Requeued during ReelFetch shutdown";
     } else {
-      job.status = job.cancelRequested ? "cancelled" : "failed";
+      job.status = "failed";
       job.error = error.message;
       job.finishedAt = new Date().toISOString();
+      // A full disk should get its space back; a network failure can resume.
+      if (writeFailed) await removePartial(job);
     }
   } finally {
     downloadControllers.delete(job.id);
+    job.speed = 0;
+    delete job.cancelRequested;
+    delete job.pauseRequested;
     delete job.lastPersistedAt;
     persistQueueJob(job);
     sendQueue();
     if (!shuttingDown) processQueue();
   }
+}
+
+function removeQueueJobs(jobs) {
+  if (!jobs.length) return;
+  const removed = new Set(jobs);
+  for (let index = queue.length - 1; index >= 0; index -= 1) {
+    if (removed.has(queue[index])) queue.splice(index, 1);
+  }
+  store.deleteQueueJobs(jobs.map((job) => job.id));
+  for (const job of jobs) removePartial(job);
+}
+
+const QUEUE_ACTIONS = {
+  cancel: ["queued", "paused", "downloading"],
+  pause: ["queued", "downloading"],
+  resume: ["paused"],
+  retry: ["failed", "cancelled"],
+  top: ["queued", "paused"]
+};
+
+function selectActionJobs(action, selection) {
+  const ids = Array.isArray(selection.ids) ? new Set(selection.ids) : null;
+  return queue.filter((job) => QUEUE_ACTIONS[action].includes(job.status)
+    && (!ids || ids.has(job.id))
+    && (!selection.mediaId || job.mediaId === selection.mediaId)
+    && !(selection.waitingOnly === true && job.status === "downloading"));
+}
+
+function applyQueueAction(action, selection = {}) {
+  let jobs = selectActionJobs(action, selection);
+  const running = jobs.filter((job) => job.status === "downloading");
+  const waiting = jobs.filter((job) => job.status !== "downloading");
+  if (action === "cancel") removeQueueJobs(waiting);
+  if (action === "pause") for (const job of waiting) job.status = "paused";
+  if (action === "resume") for (const job of waiting) job.status = "queued";
+  if (action === "retry") {
+    const targets = new Set(queue.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).map(targetFor));
+    jobs = waiting.filter((job) => {
+      const target = targetFor(job);
+      if (targets.has(target)) return false;
+      targets.add(target);
+      return true;
+    });
+    for (const job of jobs) {
+      if (!job.resume) job.downloadedBytes = 0;
+      job.status = "queued";
+      job.error = null;
+      delete job.finishedAt;
+    }
+  }
+  if (action === "top") {
+    const first = queue.reduce((lowest, job) => Math.min(lowest, job.order || 0), 0) - 1;
+    for (const job of waiting) job.order = first;
+    sortQueue();
+  }
+  for (const job of running) {
+    job[action === "cancel" ? "cancelRequested" : "pauseRequested"] = true;
+    downloadControllers.get(job.id)?.abort();
+  }
+  if (action !== "cancel") store.saveQueueJobs(jobs);
+  if (jobs.length) sendQueue();
+  processQueue();
+  return jobs.length;
+}
+
+// Array.sort is stable, so jobs with the same order keep their queue position.
+function sortQueue() {
+  queue.sort((left, right) => (left.order || 0) - (right.order || 0));
 }
 
 function processQueue() {
@@ -1421,7 +1552,7 @@ function hasActiveQueueItem(media, item) {
     ? targetFor({ type: media.type, parentTitle: media.title, item })
     : null;
   // Movie IDs can change with the stream URL, so also compare destinations.
-  return queue.some((job) => ["queued", "downloading"].includes(job.status)
+  return queue.some((job) => ACTIVE_JOB_STATUSES.has(job.status)
     && ((job.mediaId === media.id && job.item.id === item.id)
       || (movieTarget && job.type === "movie" && targetFor(job) === movieTarget)));
 }
@@ -1785,6 +1916,7 @@ const server = http.createServer(async (request, response) => {
         monitorIntervalMinutes: settings.monitorIntervalMinutes,
         queuedJobs: queue.filter((job) => job.status === "queued").length,
         activeJobs: queue.filter((job) => job.status === "downloading").length,
+        pausedJobs: queue.filter((job) => job.status === "paused").length,
         ...libraryMeta
       });
     }
@@ -2062,10 +2194,7 @@ const server = http.createServer(async (request, response) => {
       return json(response, 200, { items: queueSnapshot() });
     }
     if (request.method === "DELETE" && parsed.pathname === "/api/queue/finished") {
-      for (let index = queue.length - 1; index >= 0; index -= 1) {
-        if (!["queued", "downloading"].includes(queue[index].status)) queue.splice(index, 1);
-      }
-      store.deleteFinishedQueueJobs();
+      removeQueueJobs(queue.filter((job) => !ACTIVE_JOB_STATUSES.has(job.status)));
       sendQueue();
       return json(response, 200, { ok: true });
     }
@@ -2078,18 +2207,21 @@ const server = http.createServer(async (request, response) => {
       });
       return json(response, 201, { items: jobs });
     }
+    if (request.method === "POST" && parsed.pathname === "/api/queue/actions") {
+      const body = await readJson(request);
+      if (!Object.hasOwn(QUEUE_ACTIONS, String(body.action))) return json(response, 400, { error: "Unknown queue action" });
+      if (!Array.isArray(body.ids) && typeof body.mediaId !== "string" && body.all !== true) {
+        return json(response, 400, { error: "Choose which queue items to change" });
+      }
+      return json(response, 200, { changed: applyQueueAction(body.action, body) });
+    }
     if (request.method === "DELETE" && parsed.pathname.startsWith("/api/queue/")) {
       const id = parsed.pathname.split("/").pop();
       const job = queue.find((item) => item.id === id);
       if (!job) return json(response, 404, { error: "Queue item not found" });
-      if (job.status === "downloading") {
-        job.cancelRequested = true;
-        downloadControllers.get(job.id)?.abort();
-      }
+      if (ACTIVE_JOB_STATUSES.has(job.status)) applyQueueAction("cancel", { ids: [job.id] });
       else {
-        const index = queue.indexOf(job);
-        queue.splice(index, 1);
-        store.deleteQueueJob(job.id);
+        removeQueueJobs([job]);
         sendQueue();
       }
       return json(response, 200, { ok: true });
@@ -2138,7 +2270,6 @@ async function shutdown(signal) {
   for (const job of queue.filter((item) => item.status === "downloading")) {
     job.status = "queued";
     job.startedAt = null;
-    job.downloadedBytes = 0;
     job.speed = 0;
     job.recoveryNote = `Requeued after ${signal}`;
     persistQueueJob(job);

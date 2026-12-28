@@ -125,8 +125,15 @@ the retention is configurable in **Settings**, and **Clear finished** removes
 them immediately. The hidden deduplication history is capped at 50,000 records
 so it cannot grow without bound while still remembering files moved by Servarr.
 
-Queue state is stored in SQLite. Queued jobs survive restarts, and downloads
-interrupted by a restart or graceful Docker shutdown are requeued automatically.
+Queue state is stored in SQLite. Queued and paused jobs survive restarts, and
+downloads interrupted by a restart or graceful Docker shutdown are requeued
+automatically.
+
+Paused, interrupted, and retried downloads continue from the partial file when
+the media server supports HTTP range requests and still reports the same file.
+Otherwise they start again from the beginning. Queue items can be paused,
+resumed, retried, moved to the top, or cancelled one at a time, per series, or
+all at once. Cancelling a download removes its partial file.
 
 For an intentional replacement, enable **Override completed download** before
 adding a movie or selected episodes to the queue. Active queue entries are

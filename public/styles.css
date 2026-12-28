@@ -220,8 +220,9 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .queue-heading h3 { margin: 0; font: 700 14px/1.2 "Manrope", sans-serif; }
 .queue-heading span { color: var(--cyan); font-size: 10px; }
 .queue-heading > svg { color: var(--faint); }
-.queue-heading > button { padding: 4px 7px; border: 1px solid var(--line); border-radius: 3px; background: transparent; color: var(--muted); cursor: pointer; font-size: 8px; font-weight: 700; }
-.queue-heading > button:hover { color: var(--text); background: var(--surface-2); }
+.queue-bulk { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+.queue-bulk button { padding: 5px 9px; border: 1px solid var(--line); border-radius: 3px; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; font-weight: 700; }
+.queue-bulk button:hover { color: var(--text); background: var(--surface-2); }
 .queue-list { display: grid; gap: 16px; }
 .queue-item { min-width: 0; }
 .queue-row { justify-content: space-between; gap: 10px; }
@@ -229,7 +230,8 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .queue-row strong { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .queue-row small { color: var(--muted); font-size: 9px; text-transform: capitalize; }
 .queue-row button { width: 24px; height: 24px; display: grid; place-items: center; flex: none; padding: 0; border: 0; background: transparent; color: var(--faint); cursor: pointer; }
-.queue-row button:hover { color: var(--danger); }
+.queue-row button:hover { color: var(--text); }
+.queue-row button[data-queue-action="cancel"]:hover { color: var(--danger); }
 .queue-row button svg { width: 14px; }
 .progress { height: 3px; overflow: hidden; margin: 9px 0 6px; border-radius: 99px; background: var(--surface-3); }
 .progress span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
@@ -238,6 +240,12 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .job-state.completed { color: var(--cyan); }
 .job-state.failed { color: var(--danger); }
 #source-notice { display: contents; }
+.queue-actions { display: flex; align-items: center; flex: none; gap: 2px; }
+.queue-row button:focus-visible, .queue-bulk button:focus-visible { outline: 2px solid var(--accent); }
+.progress.is-paused span { background: var(--faint); }
+.queue-error { margin: 5px 0 0; color: var(--danger); font-size: 11px; line-height: 1.4; }
+.queue-series { display: grid; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.queue-series h4 { margin: 0; color: var(--muted); font-size: 11px; }
 .queue-more { margin: 0; color: var(--faint); font-size: 10px; text-align: center; }
 .queue-empty { padding: 23px 0; text-align: center; color: var(--faint); }
 .queue-empty svg { width: 25px; height: 25px; }

@@ -8,6 +8,9 @@ const icons = {
   download: '<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 20h14"/></svg>',
   close: '<svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>',
   chevron: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>',
+  top: '<svg viewBox="0 0 24 24"><path d="M5 4h14M12 20V8m-5 5 5-5 5 5"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3z"/></svg>',
   activity: '<svg viewBox="0 0 24 24"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
@@ -135,7 +138,7 @@ function canManageMonitoring() {
 }
 
 function queueCount() {
-  return state.queue.filter((job) => ["queued", "downloading"].includes(job.status)).length;
+  return state.queue.filter(isActiveJob).length;
 }
 
 function formatBytes(bytes) {
@@ -624,15 +627,17 @@ function renderSeason(item, season, selectedIds) {
 }
 
 function isActiveJob(job) {
-  return ["queued", "downloading"].includes(job.status);
+  return ["queued", "downloading", "paused"].includes(job.status);
 }
 
-// Running downloads first, then the next ones in line, then the latest finished.
+// Running downloads first, then recent failures, the next ones in line, and the
+// latest finished.
 function visibleQueueJobs() {
-  const running = state.queue.filter((job) => job.status === "downloading");
-  const waiting = state.queue.filter((job) => job.status === "queued");
-  const finished = state.queue.filter((job) => !isActiveJob(job)).reverse();
-  return [...running, ...[...waiting, ...finished].slice(0, Math.max(0, 6 - running.length))];
+  const withStatus = (status) => state.queue.filter((job) => job.status === status);
+  const running = withStatus("downloading");
+  const finished = state.queue.filter((job) => !isActiveJob(job) && job.status !== "failed").reverse();
+  const others = [...withStatus("failed").reverse().slice(0, 2), ...withStatus("queued"), ...withStatus("paused"), ...finished];
+  return [...running, ...others.slice(0, Math.max(0, 6 - running.length))];
 }
 
 function queueProgress(job) {
@@ -645,29 +650,93 @@ function queueStats(job) {
   return `<span>${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` / ${formatBytes(job.totalBytes)}` : ""}</span><span>${job.speed ? `${formatBytes(job.speed)}/s` : job.status}</span>`;
 }
 
-function renderQueue() {
-  const jobs = visibleQueueJobs();
-  const active = state.queue.filter((job) => job.status === "downloading").length;
-  const waiting = state.queue.filter((job) => job.status === "queued").length;
-  const finished = state.queue.length - active - waiting;
-  const hiddenWaiting = waiting - jobs.filter((job) => job.status === "queued").length;
-  const summary = [active && `${active} active`, waiting && `${waiting} waiting`].filter(Boolean).join(" · ");
+function queueButton(action, title, icon, attributes) {
+  return `<button data-queue-action="${action}" ${attributes} title="${title}" aria-label="${title}">${icons[icon]}</button>`;
+}
+
+function renderQueueItem(job) {
+  const id = `data-id="${job.id}"`;
+  const buttons = [
+    ["queued", "paused"].includes(job.status) && queueButton("top", "Move to top", "top", id),
+    ["queued", "downloading"].includes(job.status) && queueButton("pause", "Pause", "pause", id),
+    job.status === "paused" && queueButton("resume", "Resume", "play", id),
+    ["failed", "cancelled"].includes(job.status) && queueButton("retry", "Retry", "refresh", id),
+    isActiveJob(job) && queueButton("cancel", "Cancel", "close", id)
+  ].filter(Boolean).join("");
+  const label = job.type === "series" && job.season
+    ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}`
+    : escapeHtml(job.status);
   return `
-    <section class="queue-panel" id="queue-panel">
-      <div class="queue-heading"><div><h3>Download queue</h3><span>${summary || `${state.queue.length} items`}</span></div>${finished ? `<button id="clear-finished">Clear finished</button>` : icons.queue}</div>
-      <div class="queue-list">
-        ${!jobs.length ? `<div class="queue-empty">${icons.folder}<p>Your queue is quiet.</p><small>Add a movie or series to begin.</small></div>` : ""}
-        ${jobs.map((job) => `
             <article class="queue-item" data-job="${job.id}">
               <div class="queue-row">
-                <div><strong>${escapeHtml(job.parentTitle)}</strong><small>${job.type === "series" && job.season ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}` : escapeHtml(job.status)}</small></div>
-                ${isActiveJob(job) ? `<button data-remove-job="${job.id}" title="Cancel">${icons.close}</button>` : `<span class="job-state ${job.status}">${job.status}</span>`}
+                <div><strong>${escapeHtml(job.parentTitle)}</strong><small>${label}</small></div>
+                <span class="queue-actions">${isActiveJob(job) ? "" : `<span class="job-state ${job.status}">${job.status}</span>`}${buttons}</span>
               </div>
-              <div class="progress"><span style="width:${queueProgress(job)}%"></span></div>
+              <div class="progress ${job.status === "paused" ? "is-paused" : ""}"><span style="width:${queueProgress(job)}%"></span></div>
               <div class="queue-stats">${queueStats(job)}</div>
-            </article>`).join("")}
-        ${hiddenWaiting > 0 ? `<p class="queue-more">${hiddenWaiting} more waiting</p>` : ""}
+              ${job.status === "failed" && job.error ? `<p class="queue-error">${escapeHtml(job.error)}</p>` : ""}
+            </article>`;
+}
+
+// One row per series with several unfinished episodes, to act on all of them.
+function renderQueueSeries() {
+  const groups = new Map();
+  for (const job of state.queue.filter((item) => item.type === "series" && isActiveJob(item))) {
+    groups.set(job.mediaId, [...(groups.get(job.mediaId) || []), job]);
+  }
+  const rows = [...groups].filter(([, jobs]) => jobs.length > 1);
+  if (!rows.length) return "";
+  return `
+      <div class="queue-series">
+        <h4>By series</h4>
+        ${rows.map(([mediaId, jobs]) => {
+          const media = `data-media-id="${escapeHtml(mediaId)}"`;
+          const paused = jobs.every((job) => job.status === "paused");
+          return `
+        <div class="queue-row">
+          <div><strong>${escapeHtml(jobs[0].parentTitle)}</strong><small>${jobs.length} episodes</small></div>
+          <span class="queue-actions">
+            ${queueButton("top", "Move series to top", "top", media)}
+            ${paused ? queueButton("resume", "Resume series", "play", media) : queueButton("pause", "Pause series", "pause", media)}
+            ${queueButton("cancel", "Cancel series", "close", media)}
+          </span>
+        </div>`;
+        }).join("")}
+      </div>`;
+}
+
+function renderQueue() {
+  const jobs = visibleQueueJobs();
+  const count = (status) => state.queue.filter((job) => job.status === status).length;
+  const active = count("downloading");
+  const waiting = count("queued");
+  const paused = count("paused");
+  const failed = count("failed");
+  const finished = state.queue.length - active - waiting - paused;
+  const hidden = state.queue.filter(isActiveJob).length - jobs.filter(isActiveJob).length;
+  const summary = [
+    active && `${active} active`,
+    waiting && `${waiting} waiting`,
+    paused && `${paused} paused`,
+    failed && `${failed} failed`
+  ].filter(Boolean).join(" · ");
+  const bulk = [
+    active + waiting > 0 && '<button data-queue-action="pause" data-all>Pause all</button>',
+    paused > 0 && '<button data-queue-action="resume" data-all>Resume all</button>',
+    failed > 0 && '<button data-queue-action="retry" data-failed>Retry failed</button>',
+    waiting + paused > 0 && '<button data-queue-action="cancel" data-all data-waiting>Cancel waiting</button>',
+    finished > 0 && '<button id="clear-finished">Clear finished</button>'
+  ].filter(Boolean).join("");
+  return `
+    <section class="queue-panel" id="queue-panel">
+      <div class="queue-heading"><div><h3>Download queue</h3><span>${summary || `${state.queue.length} items`}</span></div>${icons.queue}</div>
+      ${bulk ? `<div class="queue-bulk">${bulk}</div>` : ""}
+      <div class="queue-list">
+        ${!jobs.length ? `<div class="queue-empty">${icons.folder}<p>Your queue is quiet.</p><small>Add a movie or series to begin.</small></div>` : ""}
+        ${jobs.map(renderQueueItem).join("")}
+        ${hidden > 0 ? `<p class="queue-more">${hidden} more in the queue</p>` : ""}
       </div>
+      ${renderQueueSeries()}
     </section>`;
 }
 
@@ -705,9 +774,7 @@ function bindNoticeEvents() {
 }
 
 function bindQueueEvents() {
-  document.querySelectorAll("[data-remove-job]").forEach((button) => button.addEventListener("click", async () => {
-    await fetch(`/api/queue/${button.dataset.removeJob}`, { method: "DELETE" });
-  }));
+  document.querySelectorAll("[data-queue-action]").forEach((button) => button.addEventListener("click", () => runQueueAction(button)));
   document.querySelector("#clear-finished")?.addEventListener("click", async () => {
     await fetch("/api/queue/finished", { method: "DELETE" });
   });
@@ -866,6 +933,29 @@ function bindEvents() {
   document.querySelectorAll("[data-refresh-monitor]").forEach((button) => button.addEventListener("click", () => refreshMonitored(button.dataset.refreshMonitor)));
   document.querySelectorAll("[data-remove-monitor]").forEach((button) => button.addEventListener("click", () => removeMonitored(button.dataset.removeMonitor)));
   bindQueueEvents();
+}
+
+async function runQueueAction(button) {
+  const { queueAction: action, id, mediaId } = button.dataset;
+  const body = { action };
+  if (id) body.ids = [id];
+  else if (mediaId) body.mediaId = mediaId;
+  else if ("failed" in button.dataset) body.ids = state.queue.filter((job) => job.status === "failed").map((job) => job.id);
+  else body.all = true;
+  if ("waiting" in button.dataset) body.waitingOnly = true;
+  if (action === "cancel" && !id) {
+    const jobs = state.queue.filter((job) => isActiveJob(job)
+      && (!mediaId || job.mediaId === mediaId)
+      && !(body.waitingOnly && job.status === "downloading"));
+    const automated = jobs.some((job) => job.automated);
+    if (!window.confirm(`Cancel ${jobs.length} download${jobs.length === 1 ? "" : "s"}?${automated ? " Monitored titles are queued again at the next refresh. Pause them or turn off their automatic downloading to prevent that." : ""}`)) return;
+  }
+  const response = await fetch("/api/queue/actions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) window.alert((await response.json()).error || "Could not change the queue");
 }
 
 function closeSettings() {
