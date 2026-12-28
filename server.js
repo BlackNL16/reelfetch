@@ -14,6 +14,7 @@ const {
   verify: verifySignature
 } = require("node:crypto");
 const { SqliteStore } = require("./storage");
+const { importDownload, remotePath, serviceName } = require("./servarr");
 
 loadEnv(path.join(__dirname, ".env"));
 
@@ -51,6 +52,10 @@ let settings = {
   sonarrApiKey: "",
   radarrUrl: "",
   radarrApiKey: "",
+  sonarrImport: false,
+  sonarrPath: "",
+  radarrImport: false,
+  radarrPath: "",
   queueRetentionHours: 24,
   monitorIntervalMinutes: monitorInterval(process.env.MONITOR_INTERVAL_MINUTES, 15)
 };
@@ -355,6 +360,10 @@ async function loadSettings() {
       sonarrApiKey: typeof saved.sonarrApiKey === "string" ? saved.sonarrApiKey : "",
       radarrUrl: typeof saved.radarrUrl === "string" ? saved.radarrUrl.replace(/\/+$/, "") : "",
       radarrApiKey: typeof saved.radarrApiKey === "string" ? saved.radarrApiKey : "",
+      sonarrImport: saved.sonarrImport === true,
+      sonarrPath: typeof saved.sonarrPath === "string" ? saved.sonarrPath : "",
+      radarrImport: saved.radarrImport === true,
+      radarrPath: typeof saved.radarrPath === "string" ? saved.radarrPath : "",
       queueRetentionHours: Number.isFinite(Number(saved.queueRetentionHours))
         ? Math.max(1, Math.min(720, Number(saved.queueRetentionHours)))
         : 24,
@@ -392,6 +401,10 @@ async function saveSettings(next) {
     sonarrApiKey: typeof next.sonarrApiKey === "string" ? next.sonarrApiKey : settings.sonarrApiKey,
     radarrUrl: typeof next.radarrUrl === "string" ? next.radarrUrl.trim().replace(/\/+$/, "") : settings.radarrUrl,
     radarrApiKey: typeof next.radarrApiKey === "string" ? next.radarrApiKey : settings.radarrApiKey,
+    sonarrImport: typeof next.sonarrImport === "boolean" ? next.sonarrImport : settings.sonarrImport,
+    sonarrPath: typeof next.sonarrPath === "string" ? next.sonarrPath.trim() : settings.sonarrPath,
+    radarrImport: typeof next.radarrImport === "boolean" ? next.radarrImport : settings.radarrImport,
+    radarrPath: typeof next.radarrPath === "string" ? next.radarrPath.trim() : settings.radarrPath,
     queueRetentionHours: Number.isFinite(Number(next.queueRetentionHours))
       ? Math.max(1, Math.min(720, Number(next.queueRetentionHours)))
       : settings.queueRetentionHours,
@@ -1323,7 +1336,7 @@ async function recordCompletedDownload(media, item, details = {}) {
 
 function publicJob(job) {
   const { item, resume, ...rest } = job;
-  return { ...rest, itemId: item.id, mediaTitle: item.title, season: item.season, episode: item.episode };
+  return { ...rest, itemId: item.id, canImport: canImport(job), mediaTitle: item.title, season: item.season, episode: item.episode };
 }
 
 function queueSnapshot() {
@@ -1504,6 +1517,9 @@ async function downloadJob(job) {
       job.historyError = historyError.message;
       console.error("Could not persist completed download history:", historyError);
     }
+    delete job.importStatus;
+    delete job.importMessage;
+    if (automaticImport(job.type) && canImport(job)) scheduleImport(job);
   } catch (error) {
     if (job.cancelRequested) {
       job.status = "cancelled";
@@ -1548,7 +1564,8 @@ const QUEUE_ACTIONS = {
   pause: ["queued", "downloading"],
   resume: ["paused"],
   retry: ["failed", "cancelled"],
-  top: ["queued", "paused"]
+  top: ["queued", "paused"],
+  import: ["completed"]
 };
 
 function selectActionJobs(action, selection) {
@@ -1563,6 +1580,10 @@ function applyQueueAction(action, selection = {}) {
   let jobs = selectActionJobs(action, selection);
   const running = jobs.filter((job) => job.status === "downloading");
   const waiting = jobs.filter((job) => job.status !== "downloading");
+  if (action === "import") {
+    jobs = jobs.filter(canImport);
+    jobs.forEach(scheduleImport);
+  }
   if (action === "cancel") removeQueueJobs(waiting);
   if (action === "pause") for (const job of waiting) job.status = "paused";
   if (action === "resume") for (const job of waiting) job.status = "queued";
@@ -1713,18 +1734,158 @@ function normalizeServarrUrl(value) {
   return url.toString().replace(/\/+$/, "");
 }
 
-async function servarrRequest(type, pathname) {
+function servarrConnection(type, overrides = {}) {
   const isSeries = type === "series";
-  const baseUrl = isSeries ? settings.sonarrUrl : settings.radarrUrl;
-  const apiKey = isSeries ? settings.sonarrApiKey : settings.radarrApiKey;
-  const label = isSeries ? "Sonarr" : "Radarr";
-  if (!baseUrl || !apiKey) throw new Error(`${label} is not configured in Settings`);
-  const response = await fetch(`${normalizeServarrUrl(baseUrl)}${pathname}`, {
-    headers: { accept: "application/json", "x-api-key": apiKey },
-    signal: AbortSignal.timeout(SERVARR_TIMEOUT)
-  });
+  return {
+    url: overrides.url || (isSeries ? settings.sonarrUrl : settings.radarrUrl),
+    apiKey: overrides.apiKey || (isSeries ? settings.sonarrApiKey : settings.radarrApiKey),
+    path: typeof overrides.path === "string" ? overrides.path.trim() : isSeries ? settings.sonarrPath : settings.radarrPath
+  };
+}
+
+async function servarrRequest(type, pathname, { method = "GET", body = null, connection = servarrConnection(type), timeout = SERVARR_TIMEOUT } = {}) {
+  const label = serviceName(type);
+  if (!connection.url || !connection.apiKey) throw new Error(`${label} is not configured in Settings`);
+  let response;
+  try {
+    response = await fetch(`${normalizeServarrUrl(connection.url)}${pathname}`, {
+      method,
+      headers: {
+        accept: "application/json",
+        "x-api-key": connection.apiKey,
+        ...(body ? { "content-type": "application/json" } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeout)
+    });
+  } catch (error) {
+    throw new Error(error.name === "TimeoutError" ? `${label} did not answer in time` : `Could not reach ${label}`);
+  }
+  if (response.status === 401) throw new Error(`${label} did not accept the API key`);
   if (!response.ok) throw new Error(`${label} request failed with ${response.status}`);
-  return response.json();
+  try {
+    return await response.json();
+  } catch {
+    throw new Error(`The address does not answer like ${label}`);
+  }
+}
+
+// One list serves every title that is checked or imported within a minute.
+const servarrEntries = new Map();
+
+function servarrLibrary(type) {
+  const cached = servarrEntries.get(type);
+  if (cached && Date.now() - cached.at < 60 * 1000) return cached.entries;
+  const entries = servarrRequest(type, type === "series" ? "/api/v3/series" : "/api/v3/movie", { timeout: 60 * 1000 });
+  servarrEntries.set(type, { at: Date.now(), entries });
+  entries.catch(() => servarrEntries.delete(type));
+  return entries;
+}
+
+function servarrConfigured(type) {
+  const { url, apiKey } = servarrConnection(type);
+  return Boolean(url && apiKey);
+}
+
+// The setting covers automatic imports. Administrators can always import by hand.
+function automaticImport(type) {
+  return servarrConfigured(type) && (type === "series" ? settings.sonarrImport : settings.radarrImport);
+}
+
+function canImport(job) {
+  return job.status === "completed"
+    && Boolean(job.destination)
+    && servarrConfigured(job.type)
+    && !["pending", "waiting", "imported"].includes(job.importStatus);
+}
+
+function setImportStatus(job, status, message = null) {
+  job.importStatus = status;
+  job.importMessage = message;
+  if (queue.includes(job)) persistQueueJob(job);
+}
+
+const importsRunning = new Set();
+let importChain = Promise.resolve();
+
+// Imports run one at a time, so Sonarr and Radarr are not flooded.
+function scheduleImport(job) {
+  if (importsRunning.has(job.id)) return;
+  importsRunning.add(job.id);
+  setImportStatus(job, "pending");
+  importChain = importChain
+    .then(() => runImport(job))
+    .catch((error) => console.error("Could not record an import result:", error))
+    .finally(() => importsRunning.delete(job.id));
+}
+
+async function runImport(job) {
+  if (shuttingDown) return;
+  const root = downloadRootForType(job.type);
+  const file = path.resolve(root, job.destination);
+  let result;
+  try {
+    if (!servarrConfigured(job.type)) {
+      result = { status: null };
+    } else if (!await fsp.access(file).then(() => true, () => false)) {
+      result = { status: "skipped", message: "The file is no longer in the download folder" };
+    } else {
+      await shareWithServarr(root, file);
+      const pinned = monitored.find((item) => item.mediaId === job.mediaId)?.metadata;
+      result = await importDownload({
+        type: job.type,
+        file: remotePath(path.relative(root, file), root, servarrConnection(job.type).path, path),
+        title: job.parentTitle,
+        year: extractYear(job.parentTitle),
+        season: job.item.season,
+        episode: job.item.episode,
+        providerId: job.type === "series" ? pinned?.tvdbId : pinned?.tmdbId,
+        entries: await servarrLibrary(job.type),
+        request: (pathname, options) => servarrRequest(job.type, pathname, { timeout: 2 * 60 * 1000, ...options })
+      });
+    }
+  } catch (error) {
+    // Tried again by retryImports(), for example after Sonarr restarts.
+    result = { status: "waiting", message: error.message };
+  }
+  if (shuttingDown) return;
+  setImportStatus(job, result.status, result.message);
+  sendQueue();
+}
+
+// Sonarr and Radarr usually run as another user, who must be able to move the file.
+async function shareWithServarr(root, file) {
+  await fsp.chmod(file, 0o666).catch(() => {});
+  for (let folder = path.dirname(file); folder !== root && folder.startsWith(root + path.sep); folder = path.dirname(folder)) {
+    await fsp.chmod(folder, 0o777).catch(() => {});
+  }
+}
+
+function retryImports() {
+  const jobs = queue.filter((job) => job.status === "completed" && ["pending", "waiting"].includes(job.importStatus));
+  jobs.forEach(scheduleImport);
+  if (jobs.length) sendQueue();
+}
+
+// Checks the address, the key, and whether both apps see the same folder. A
+// temporary file proves the folder is shared, not just named the same.
+async function testServarr(type, overrides) {
+  const connection = servarrConnection(type, overrides);
+  const status = await servarrRequest(type, "/api/v3/system/status", { connection });
+  const name = serviceName(type);
+  if (status.appName && status.appName !== name) throw new Error(`This address is ${status.appName}, not ${name}`);
+  const root = downloadRootForType(type);
+  const folder = connection.path || root;
+  const marker = `reelfetch-check-${randomBytes(6).toString("hex")}.txt`;
+  await fsp.mkdir(root, { recursive: true });
+  await fsp.writeFile(path.join(root, marker), "ReelFetch folder check. This file can be deleted.\n");
+  try {
+    const slash = folder.includes("\\") ? "\\" : "/";
+    const listing = await servarrRequest(type, `/api/v3/filesystem?path=${encodeURIComponent(folder.replace(/[\\/]+$/, "") + slash)}&includeFiles=true`, { connection });
+    return { version: status.version || "", folder, shared: (listing.files || []).some((item) => item.name === marker) };
+  } finally {
+    await fsp.rm(path.join(root, marker), { force: true });
+  }
 }
 
 function sonarrWantedEpisodes(episodes, now = Date.now()) {
@@ -1738,14 +1899,14 @@ function sonarrWantedEpisodes(episodes, now = Date.now()) {
 async function servarrWantedFor(monitoredItem) {
   if (!monitoredItem.metadata) throw new Error("Pin a metadata match before enabling Servarr wanted sync");
   if (monitoredItem.type === "series") {
-    const allSeries = await servarrRequest("series", "/api/v3/series");
+    const allSeries = await servarrLibrary("series");
     const series = allSeries.find((candidate) => Number(candidate.tvdbId) === Number(monitoredItem.metadata.tvdbId));
     if (!series) throw new Error("This TVDB series was not found in Sonarr");
     if (series.monitored !== true) return { provider: "sonarr", linked: true, wanted: new Set(), status: "not-monitored" };
     const episodes = await servarrRequest("series", `/api/v3/episode?seriesId=${encodeURIComponent(series.id)}&includeImages=false`);
     return { provider: "sonarr", linked: true, wanted: new Set(sonarrWantedEpisodes(episodes)), status: "linked" };
   }
-  const movies = await servarrRequest("movie", "/api/v3/movie");
+  const movies = await servarrLibrary("movie");
   const movie = movies.find((candidate) => Number(candidate.tmdbId) === Number(monitoredItem.metadata.tmdbId));
   if (!movie) throw new Error("This TMDB movie was not found in Radarr");
   const wanted = movie.monitored === true && movie.hasFile !== true && movie.isAvailable !== false;
@@ -1986,7 +2147,8 @@ const server = http.createServer(async (request, response) => {
     if (!auth.ok) return unauthorized(request, response, auth.mode);
     const currentUser = auth.user;
 
-    if ((parsed.pathname === "/api/settings" || parsed.pathname.startsWith("/api/users"))
+    if ((parsed.pathname === "/api/settings" || parsed.pathname.startsWith("/api/users")
+      || parsed.pathname.startsWith("/api/servarr"))
       && currentUser?.role !== "admin") {
       return json(response, 403, { error: "Administrator access required" });
     }
@@ -2032,9 +2194,22 @@ const server = http.createServer(async (request, response) => {
         sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
         radarrUrl: settings.radarrUrl,
         radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
+        sonarrImport: settings.sonarrImport,
+        sonarrPath: settings.sonarrPath,
+        radarrImport: settings.radarrImport,
+        radarrPath: settings.radarrPath,
         queueRetentionHours: settings.queueRetentionHours,
         monitorIntervalMinutes: settings.monitorIntervalMinutes
       });
+    }
+    if (request.method === "POST" && parsed.pathname === "/api/servarr/test") {
+      const body = await readJson(request);
+      if (!["series", "movie"].includes(body.type)) return json(response, 400, { error: "Choose Sonarr or Radarr" });
+      try {
+        return json(response, 200, await testServarr(body.type, body));
+      } catch (error) {
+        return json(response, 502, { error: error.message });
+      }
     }
     if (request.method === "GET" && parsed.pathname === "/api/users") {
       return json(response, 200, { items: users.map(publicUser) });
@@ -2154,9 +2329,14 @@ const server = http.createServer(async (request, response) => {
         sonarrApiKey,
         radarrUrl,
         radarrApiKey,
+        sonarrImport: body.sonarrImport,
+        sonarrPath: body.sonarrPath,
+        radarrImport: body.radarrImport,
+        radarrPath: body.radarrPath,
         queueRetentionHours,
         monitorIntervalMinutes
       });
+      servarrEntries.clear();
       scheduleMonitoring();
       if (basicUsername && basicPasswordHash) await ensureLocalAdmin(basicUsername, basicPasswordHash);
       sessions.clear();
@@ -2187,6 +2367,10 @@ const server = http.createServer(async (request, response) => {
         sonarrApiKeyConfigured: Boolean(settings.sonarrApiKey),
         radarrUrl: settings.radarrUrl,
         radarrApiKeyConfigured: Boolean(settings.radarrApiKey),
+        sonarrImport: settings.sonarrImport,
+        sonarrPath: settings.sonarrPath,
+        radarrImport: settings.radarrImport,
+        radarrPath: settings.radarrPath,
         queueRetentionHours: settings.queueRetentionHours,
         monitorIntervalMinutes: settings.monitorIntervalMinutes,
         sourceChanged
@@ -2282,7 +2466,8 @@ const server = http.createServer(async (request, response) => {
     if (request.method === "DELETE" && parsed.pathname === "/api/queue/finished") {
       const statuses = (parsed.searchParams.get("status") || "").split(",").filter(Boolean);
       removeQueueJobs(queue.filter((job) => !ACTIVE_JOB_STATUSES.has(job.status)
-        && (!statuses.length || statuses.includes(job.status))));
+        && (!statuses.length || statuses.includes(job.status))
+        && !["pending", "waiting"].includes(job.importStatus)));
       sendQueue();
       return json(response, 200, { ok: true });
     }
@@ -2301,6 +2486,7 @@ const server = http.createServer(async (request, response) => {
       if (!Array.isArray(body.ids) && typeof body.mediaId !== "string" && body.all !== true) {
         return json(response, 400, { error: "Choose which queue items to change" });
       }
+      if (body.action === "import" && currentUser?.role !== "admin") return json(response, 403, { error: "Administrator access required" });
       return json(response, 200, { changed: applyQueueAction(body.action, body) });
     }
     if (request.method === "DELETE" && parsed.pathname.startsWith("/api/queue/")) {
@@ -2391,10 +2577,14 @@ async function startServer() {
       resolve();
     });
   });
-  cleanupTimer = setInterval(() => cleanupFinishedQueue(), 15 * 60 * 1000);
+  cleanupTimer = setInterval(() => {
+    cleanupFinishedQueue();
+    retryImports();
+  }, 15 * 60 * 1000);
   cleanupTimer.unref();
   scheduleMonitoring();
   processQueue();
+  retryImports();
   scheduledLibraryRefresh();
   const actualPort = server.address().port;
   console.log(`ReelFetch listening on http://localhost:${actualPort}`);

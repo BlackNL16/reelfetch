@@ -10,6 +10,7 @@ const icons = {
   chevron: '<svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
   pause: '<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>',
   play: '<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>',
+  import: '<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3zM12 10v5m-2.5-2 2.5 2.5 2.5-2.5"/></svg>',
   top: '<svg viewBox="0 0 24 24"><path d="M5 4h14M12 20V8m-5 5 5-5 5 5"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v10H3z"/></svg>',
@@ -67,6 +68,10 @@ const state = {
     sonarrApiKeyConfigured: false,
     radarrUrl: "",
     radarrApiKeyConfigured: false,
+    sonarrImport: false,
+    sonarrPath: "",
+    radarrImport: false,
+    radarrPath: "",
     queueRetentionHours: 24,
     monitorIntervalMinutes: 15
   },
@@ -566,21 +571,29 @@ function renderSettings() {
               </section>
 
               <section class="settings-panel ${state.settingsTab === "integrations" ? "active" : ""}" data-settings-panel="integrations">
-                <div class="panel-heading"><h3>Integrations</h3><p>Connect Servarr applications. Sync remains opt-in for each monitored title.</p></div>
+                <div class="panel-heading"><h3>Integrations</h3><p>Connect Servarr applications. Wanted sync stays opt-in for each monitored title.</p></div>
                 <section class="settings-card servarr-settings">
                   <div class="servarr-grid">
                     <div class="servarr-box">
                       <div class="integration-title">${icons.series}<span><strong>Sonarr</strong><small>${state.settings.sonarrApiKeyConfigured ? "API key configured" : "Not configured"}</small></span></div>
                       <label class="field-label" for="sonarr-url">URL<input class="settings-input" id="sonarr-url" type="url" value="${escapeHtml(state.settings.sonarrUrl)}" placeholder="http://sonarr:8989"></label>
                       <label class="field-label" for="sonarr-api-key">API key<input class="settings-input" id="sonarr-api-key" type="password" autocomplete="off" placeholder="${state.settings.sonarrApiKeyConfigured ? "Configured · enter a new key to replace it" : "Sonarr API key"}"></label>
+                      <label class="settings-toggle compact"><span><strong>Import automatically</strong><small>Sonarr moves each file into its library and names it.</small></span><input id="sonarr-import" type="checkbox" ${state.settings.sonarrImport ? "checked" : ""}><i></i></label>
+                      <label class="field-label" for="sonarr-path">Series folder as Sonarr sees it<input class="settings-input" id="sonarr-path" value="${escapeHtml(state.settings.sonarrPath)}" placeholder="Same as in ReelFetch: ${escapeHtml(state.settings.seriesDownloadPath)}"></label>
+                      <button type="button" class="secondary-button" data-test-servarr="sonarr">Test connection</button>
+                      <p class="servarr-result" id="sonarr-result" role="status"></p>
                     </div>
                     <div class="servarr-box">
                       <div class="integration-title">${icons.movie}<span><strong>Radarr</strong><small>${state.settings.radarrApiKeyConfigured ? "API key configured" : "Not configured"}</small></span></div>
                       <label class="field-label" for="radarr-url">URL<input class="settings-input" id="radarr-url" type="url" value="${escapeHtml(state.settings.radarrUrl)}" placeholder="http://radarr:7878"></label>
                       <label class="field-label" for="radarr-api-key">API key<input class="settings-input" id="radarr-api-key" type="password" autocomplete="off" placeholder="${state.settings.radarrApiKeyConfigured ? "Configured · enter a new key to replace it" : "Radarr API key"}"></label>
+                      <label class="settings-toggle compact"><span><strong>Import automatically</strong><small>Radarr moves each file into its library and names it.</small></span><input id="radarr-import" type="checkbox" ${state.settings.radarrImport ? "checked" : ""}><i></i></label>
+                      <label class="field-label" for="radarr-path">Movies folder as Radarr sees it<input class="settings-input" id="radarr-path" value="${escapeHtml(state.settings.radarrPath)}" placeholder="Same as in ReelFetch: ${escapeHtml(state.settings.movieDownloadPath)}"></label>
+                      <button type="button" class="secondary-button" data-test-servarr="radarr">Test connection</button>
+                      <p class="servarr-result" id="radarr-result" role="status"></p>
                     </div>
                   </div>
-                  <div class="privacy-note"><span>${icons.check}</span><p>ReelFetch only reads monitored and missing status. It never edits your Sonarr or Radarr libraries.</p></div>
+                  <div class="privacy-note"><span>${icons.check}</span><p>An import moves the file out of the download folder. Finished downloads can also be imported by hand on the Queue page. ReelFetch never adds or deletes titles in Sonarr or Radarr.</p></div>
                 </section>
               </section>
 
@@ -868,6 +881,7 @@ function renderQueueItem(job, { nested = false } = {}) {
     waiting && queueButton("top", "Move to top", "top", id),
     ["queued", "downloading"].includes(job.status) && queueButton("pause", "Pause", "pause", id),
     job.status === "paused" && queueButton("resume", "Resume", "play", id),
+    job.canImport && canManageMonitoring() && queueButton("import", job.type === "series" ? "Import into Sonarr" : "Import into Radarr", "import", id),
     ["failed", "cancelled"].includes(job.status) && queueButton("retry", "Retry", "refresh", id),
     isActiveJob(job) && queueButton("cancel", "Cancel", "close", id)
   ].filter(Boolean).join("");
@@ -881,6 +895,7 @@ function renderQueueItem(job, { nested = false } = {}) {
             </div>
             ${showProgress ? `<div class="progress ${job.status === "paused" ? "is-paused" : ""}"><span style="width:${queueProgress(job)}%"></span></div>` : ""}
             <div class="queue-stats">${queueStats(job)}</div>
+            ${job.status === "completed" && job.importStatus ? `<p class="queue-import is-${job.importStatus}">${escapeHtml(importText(job))}</p>` : ""}
             ${job.status === "failed" && job.error ? `<p class="queue-error">${escapeHtml(job.error)}</p>` : ""}
           </article>`;
 }
@@ -942,7 +957,7 @@ function renderQueue() {
         ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || '<p class="queue-none">Nothing is downloading right now.</p>', waitingActions)}
         ${failed.length ? renderQueueSection("Failed", failed.length, failed.map((job) => renderQueueItem(job)).join(""), '<button data-queue-action="retry" data-failed>Retry all</button><button data-clear="failed">Clear failed</button>') : ""}
         ${waiting.length ? renderQueueSection("Up next", waiting.length, [...groups].map(renderWaitingGroup).join("")) : ""}
-        ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map((job) => renderQueueItem(job)).join("")}${finished.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finished.length}`}</button>` : ""}`, '<button data-clear="completed,cancelled">Clear finished</button>') : ""}`
+        ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map((job) => renderQueueItem(job)).join("")}${finished.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finished.length}`}</button>` : ""}`, `${canManageMonitoring() && finished.some((job) => job.canImport) ? '<button data-queue-action="import" data-all>Import all</button>' : ""}<button data-clear="completed,cancelled">Clear finished</button>`) : ""}`
       : `<div class="empty-state">${icons.queue}<h2>Your queue is empty</h2><p>Open a movie or series and choose Add to queue.</p><button class="secondary-button" data-view="library">Browse the library</button></div>`}
     </section>`;
 }
@@ -1070,6 +1085,7 @@ function bindEvents() {
   document.querySelector("#save-settings-tab")?.addEventListener("click", () => {
     saveSettings(null, { closeAfterSave: false, targetTab: pendingSettingsTab });
   });
+  document.querySelectorAll("[data-test-servarr]").forEach((button) => button.addEventListener("click", () => testServarr(button)));
   document.querySelector("#auth-mode")?.addEventListener("change", (event) => {
     document.querySelectorAll("[data-auth-fields]").forEach((section) => {
       const visible = section.dataset.authFields === "password"
@@ -1190,6 +1206,51 @@ function applyRoute() {
     if (state.loading) loadLibrary({ quiet: true });
   }
   window.scrollTo(0, 0);
+}
+
+// Tests what is typed in the form, before it is saved.
+async function testServarr(button) {
+  const name = button.dataset.testServarr;
+  const label = name === "sonarr" ? "Sonarr" : "Radarr";
+  const result = document.querySelector(`#${name}-result`);
+  const show = (text, kind) => {
+    result.textContent = text;
+    result.className = `servarr-result ${kind}`;
+  };
+  button.disabled = true;
+  show("Testing…", "");
+  try {
+    const response = await fetch("/api/servarr/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        type: name === "sonarr" ? "series" : "movie",
+        url: document.querySelector(`#${name}-url`).value.trim(),
+        apiKey: document.querySelector(`#${name}-api-key`).value,
+        path: document.querySelector(`#${name}-path`).value
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "The test failed");
+    if (data.shared) show(`Connected to ${label} ${data.version}. It can see ${data.folder}.`, "is-ok");
+    else show(`Connected to ${label} ${data.version}, but it cannot see ReelFetch's files in ${data.folder}. Give ${label} the same host folder, and enter the path it uses above.`, "is-warning");
+  } catch (error) {
+    show(error.message, "is-error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function importText(job) {
+  const service = job.type === "series" ? "Sonarr" : "Radarr";
+  return {
+    pending: `Handing over to ${service}…`,
+    waiting: `Waiting for ${service}: ${job.importMessage}. Trying again within 15 minutes`,
+    imported: `Imported by ${service}`,
+    rejected: `${service} refused it: ${job.importMessage}`,
+    skipped: `Not imported: ${job.importMessage}`,
+    failed: `Import failed: ${job.importMessage}`
+  }[job.importStatus] || "";
 }
 
 async function runQueueAction(button) {
@@ -1637,6 +1698,10 @@ async function saveSettings(event, options = {}) {
   const sonarrApiKey = document.querySelector("#sonarr-api-key")?.value || "";
   const radarrUrl = document.querySelector("#radarr-url")?.value || "";
   const radarrApiKey = document.querySelector("#radarr-api-key")?.value || "";
+  const imports = Object.fromEntries(["sonarr", "radarr"].flatMap((name) => [
+    [`${name}Import`, document.querySelector(`#${name}-import`)?.checked ?? state.settings[`${name}Import`]],
+    [`${name}Path`, document.querySelector(`#${name}-path`)?.value ?? state.settings[`${name}Path`]]
+  ]));
   const queueRetentionHours = Number(document.querySelector("#queue-retention-hours")?.value || 24);
   const monitorIntervalMinutes = Number(document.querySelector("#monitor-interval-minutes")?.value || 15);
   const saveButtons = document.querySelectorAll(".save-settings, #save-settings-tab");
@@ -1671,6 +1736,7 @@ async function saveSettings(event, options = {}) {
         sonarrApiKey,
         radarrUrl,
         radarrApiKey,
+        ...imports,
         queueRetentionHours,
         monitorIntervalMinutes
       })
@@ -1698,6 +1764,10 @@ async function saveSettings(event, options = {}) {
       sonarrApiKeyConfigured: data.sonarrApiKeyConfigured,
       radarrUrl: data.radarrUrl,
       radarrApiKeyConfigured: data.radarrApiKeyConfigured,
+      sonarrImport: data.sonarrImport,
+      sonarrPath: data.sonarrPath,
+      radarrImport: data.radarrImport,
+      radarrPath: data.radarrPath,
       queueRetentionHours: data.queueRetentionHours,
       monitorIntervalMinutes: data.monitorIntervalMinutes
     };

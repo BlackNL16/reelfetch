@@ -8,6 +8,7 @@ on:
       - Dockerfile
       - package.json
       - server.js
+      - servarr.js
       - storage.js
       - public/**
       - .dockerignore

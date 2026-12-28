@@ -115,6 +115,20 @@ key. Each monitored title then has an independent **Sonarr wanted** or
 only monitored files that Servarr reports as missing. Unaired Sonarr episodes
 are ignored. This option is disabled by default for every title.
 
+### Importing into Sonarr and Radarr
+
+Turn on **Import automatically** for Sonarr or Radarr under **Settings →
+Integrations** to hand over each download as soon as it completes. ReelFetch
+tells them which episode or movie the file is, and they move and rename it by
+their own rules. The **Queue** page shows whether a file was imported, or why it
+was refused. Administrators can also import finished downloads by hand there,
+with the setting on or off.
+
+The title must already exist in Sonarr or Radarr. ReelFetch matches it by the ID
+pinned under **Monitored**, or by an unambiguous title and year. Both apps need
+access to the ReelFetch download folder. If they see it under another path, enter
+that path. **Test connection** checks the address, API key, and shared folder.
+
 Successful downloads are also written to SQLite. This history, rather than
 permanent file presence in the download folder, prevents automatic
 re-downloads. Sonarr or Radarr can therefore import and move a file out of

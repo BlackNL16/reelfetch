@@ -1,0 +1,188 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { findEntry, remotePath } = require("../servarr");
+
+test("matches library entries only when the title is unambiguous", () => {
+  const series = [
+    { id: 1, title: "Frasier", year: 1993, tvdbId: 77811 },
+    { id: 2, title: "Frasier (2023)", year: 2023, tvdbId: 416741, alternateTitles: [{ title: "Frasier" }] },
+    { id: 3, title: "Money Heist", year: 2017, tvdbId: 327417, alternateTitles: [{ title: "La Casa de Papel" }] }
+  ];
+  const id = (type, entries, wanted) => findEntry(type, entries, wanted)?.id;
+  assert.equal(id("series", series, { title: "Frasier" }), 1);
+  assert.equal(id("series", series, { title: "Frasier (2023)", year: 2023 }), 2);
+  assert.equal(id("series", series, { title: "La casa de papel" }), 3);
+  assert.equal(id("series", series, { title: "Frasier", providerId: 416741 }), 2);
+  assert.equal(id("series", series, { title: "Frasier", providerId: 999 }), undefined);
+  const movies = [{ id: 1, title: "Dune", year: 1984 }, { id: 2, title: "Dune", year: 2021 }, { id: 3, title: "Léon", year: 1994 }];
+  assert.equal(id("movie", movies, { title: "Dune (2021)", year: 2021 }), 2);
+  assert.equal(id("movie", movies, { title: "Dune" }), undefined);
+  assert.equal(id("movie", movies, { title: "Leon (1995)", year: 1995 }), 3);
+});
+
+test("translates paths for Sonarr and Radarr", () => {
+  assert.equal(remotePath("Show/Season 01/a.mkv", "/downloads/Series", "", path.posix), "/downloads/Series/Show/Season 01/a.mkv");
+  assert.equal(remotePath("Show/a.mkv", "/downloads/Series", "/data/iptv/", path.posix), "/data/iptv/Show/a.mkv");
+  assert.equal(remotePath("Show/a.mkv", "/downloads/Series", "D:\\iptv\\", path.posix), "D:\\iptv\\Show\\a.mkv");
+  assert.throws(() => remotePath("../a.mkv", "/downloads/Series", "/data", path.posix));
+});
+
+// Follows the behaviour of ManualImportController and ManualImportService.
+function fakeSonarr(library) {
+  const files = new Map();
+  const state = { offline: false, imports: [], rejections: [], root: null };
+  const local = (remote) => remote.replace("/tv-in", state.root);
+  const episode = (number) => ({
+    id: 100 + number, seasonNumber: 1, episodeNumber: number, hasFile: files.has(100 + number), episodeFileId: files.get(100 + number) || 0
+  });
+  const server = http.createServer(async (request, response) => {
+    if (state.offline) return request.socket.destroy();
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
+    const reply = (value, status = 200) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(value));
+    };
+    if (request.headers["x-api-key"] !== "right-key") return reply({ error: "Unauthorized" }, 401);
+    if (url.pathname === "/api/v3/system/status") return reply({ appName: "Sonarr", version: "4.0.0" });
+    if (url.pathname === "/api/v3/filesystem") {
+      const folder = local(url.searchParams.get("path"));
+      return reply({ files: fs.existsSync(folder) ? fs.readdirSync(folder).map((name) => ({ name })) : [] });
+    }
+    if (url.pathname === "/api/v3/series") return reply([{ id: 7, title: "Show", year: 2020, tvdbId: 55 }]);
+    if (url.pathname === "/api/v3/episode") return reply([1, 2].map(episode));
+    if (url.pathname === "/api/v3/manualimport" && request.method === "GET") {
+      const file = url.searchParams.get("folder");
+      return reply(file.startsWith("/tv-in/") && fs.existsSync(local(file))
+        ? [{ id: 1, path: file, quality: { quality: { id: 9 } }, languages: [{ id: 1 }], rejections: [{ reason: "Unknown Series" }] }]
+        : []);
+    }
+    if (url.pathname === "/api/v3/manualimport") {
+      assert.deepEqual([body[0].seriesId, body[0].seasonNumber], [7, 1]);
+      return reply([{ ...body[0], rejections: state.rejections.map((reason) => ({ reason })) }]);
+    }
+    if (url.pathname === "/api/v3/command" && request.method === "POST") {
+      const [file] = body.files;
+      state.imports.push(body);
+      fs.renameSync(local(file.path), path.join(library, `${file.episodeIds[0]}.ts`));
+      files.set(file.episodeIds[0], files.size + 1);
+      return reply({ id: 3, status: "queued" });
+    }
+    if (url.pathname === "/api/v3/command/3") return reply({ id: 3, status: "completed" });
+    return reply({}, 404);
+  });
+  return { server, state };
+}
+
+test("hands finished episodes to Sonarr and reports the outcome", async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "reelfetch-servarr-"));
+  const library = path.join(directory, "library");
+  const series = path.join(directory, "Series");
+  fs.mkdirSync(library);
+  const sonarr = fakeSonarr(library);
+  sonarr.state.root = series;
+  const source = http.createServer((request, response) => {
+    if (request.url !== "/playlist.m3u") return response.end(Buffer.alloc(1000, 5));
+    const base = `http://127.0.0.1:${source.address().port}`;
+    const line = (title, id) => `#EXTINF:-1 group-title="Series",${title}\n${base}/series/${id}.ts`;
+    response.end(["#EXTM3U", line("Show S01E01", 1), line("Show S01E02", 2), line("Show S01E09", 9), line("Other Show S01E01", 4)].join("\n"));
+  });
+  for (const server of [sonarr.server, source]) await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let child;
+  let port;
+  const launch = async () => {
+    child = spawn(process.execPath, [path.join(__dirname, "..", "server.js")], {
+      env: {
+        ...process.env, PORT: "0", DATA_DIR: path.join(directory, "data"), DOWNLOAD_DIR: directory,
+        MOVIES_DOWNLOAD_DIR: path.join(directory, "Movies"), SERIES_DOWNLOAD_DIR: series,
+        M3U_URL: `http://127.0.0.1:${source.address().port}/playlist.m3u`
+      },
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    port = await new Promise((resolve) => child.stdout.on("data", (chunk) => {
+      const match = String(chunk).match(/localhost:(\d+)/);
+      if (match) resolve(Number(match[1]));
+    }));
+  };
+  const stop = async (signal) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill(signal);
+    await exited;
+  };
+  context.after(async () => {
+    await stop("SIGKILL");
+    for (const server of [sonarr.server, source]) {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  await launch();
+  const api = async (method, pathname, body) => {
+    const response = await fetch(`http://127.0.0.1:${port}${pathname}`, { method, body: body && JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const url = `http://127.0.0.1:${sonarr.server.address().port}`;
+  const items = (await api("GET", "/api/library")).body.items;
+  const details = (await api("GET", `/api/library/${items.find((item) => item.title === "Show").id}`)).body.item;
+  const add = async (mediaId, number) => {
+    const file = details.items.find((item) => item.episode === number);
+    return (await api("POST", "/api/queue", { mediaId, episodeIds: file && mediaId === details.id ? [file.id] : [] })).body.items[0].id;
+  };
+  const until = async (id, status) => {
+    let job;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      job = (await api("GET", "/api/queue")).body.items.find((item) => item.id === id);
+      if (job.status === "completed" && job.importStatus === status) return job;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`Expected ${status}: ${JSON.stringify(job)}`);
+  };
+
+  const check = (extra) => api("POST", "/api/servarr/test", { type: "series", url, apiKey: "right-key", path: "/tv-in", ...extra });
+  assert.deepEqual((await check()).body, { version: "4.0.0", folder: "/tv-in", shared: true });
+  assert.equal((await check({ path: "/elsewhere" })).body.shared, false);
+  assert.match((await check({ apiKey: "wrong" })).body.error, /API key/);
+  assert.match((await check({ type: "movie" })).body.error, /not Radarr/);
+  assert.equal(fs.readdirSync(series).length, 0);
+
+  // Importing by hand works without the automatic setting.
+  const first = await add(details.id, 1);
+  assert.equal((await until(first, undefined)).canImport, false);
+  await api("PUT", "/api/settings", { sonarrUrl: url, sonarrApiKey: "right-key", sonarrPath: "/tv-in" });
+  assert.equal((await until(first, undefined)).canImport, true);
+  assert.equal((await api("POST", "/api/queue/actions", { action: "import", all: true })).body.changed, 1);
+  await until(first, "imported");
+  assert.deepEqual([sonarr.state.imports[0].name, sonarr.state.imports[0].importMode], ["ManualImport", "move"]);
+  assert.deepEqual(sonarr.state.imports[0].files[0].episodeIds, [101]);
+  assert.ok(fs.existsSync(path.join(library, "101.ts")));
+
+  await api("PUT", "/api/settings", { sonarrImport: true });
+  sonarr.state.rejections = ["Not an upgrade for existing episode file(s)"];
+  const second = await add(details.id, 2);
+  assert.match((await until(second, "rejected")).importMessage, /Not an upgrade/);
+  assert.equal(sonarr.state.imports.length, 1);
+  await until(await add(details.id, 9), "skipped");
+  await until(await add(items.find((item) => item.title === "Other Show").id), "skipped");
+
+  // An outage waits instead of failing, and is picked up after a restart.
+  sonarr.state.offline = true;
+  sonarr.state.rejections = [];
+  await api("POST", "/api/queue/actions", { action: "import", ids: [second] });
+  assert.match((await until(second, "waiting")).importMessage, /Could not reach Sonarr/);
+  await api("DELETE", "/api/queue/finished");
+  assert.deepEqual((await api("GET", "/api/queue")).body.items.map((item) => item.id), [second]);
+  await stop("SIGTERM");
+  sonarr.state.offline = false;
+  await launch();
+  await until(second, "imported");
+  assert.ok(fs.existsSync(path.join(library, "102.ts")));
+});
