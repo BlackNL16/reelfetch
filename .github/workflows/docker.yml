@@ -3,7 +3,6 @@ name: Publish Docker image
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
     paths:
       - Dockerfile
       - package.json
@@ -58,6 +57,33 @@ jobs:
           username: blacknl
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # The version in package.json is published once. Later builds of the same
+      # version only update latest, so a pinned version never changes.
+      - name: Check for a new version
+        id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected version in package.json: $version"
+            exit 1
+          fi
+          new=false
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' \
+              "https://hub.docker.com/v2/repositories/blacknl/reelfetch/tags/$version")
+            case "$status" in
+              404) new=true ;;
+              200) ;;
+              *) echo "Docker Hub answered with $status"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "version=$version"
+            echo "minor=${version%.*}"
+            echo "new=$new"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version $version, new: $new"
+
       - name: Generate image metadata
         id: metadata
         uses: docker/metadata-action@v5
@@ -65,8 +91,8 @@ jobs:
           images: blacknl/reelfetch
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.new }}
+            type=raw,value=${{ steps.version.outputs.minor }},enable=${{ steps.version.outputs.new }}
 
       - name: Build and push
         uses: docker/build-push-action@v6

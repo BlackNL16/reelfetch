@@ -190,6 +190,7 @@ the main options.
 | `test/` | Unit and integration tests |
 
 GitHub Actions runs the tests, and then publishes `linux/amd64` and `linux/arm64`
-images to `blacknl/reelfetch`. A push to `main` updates `latest`. A tag such as
-`v1.1.0` also publishes `1.1.0` and `1.1`. The workflow needs a repository secret
+images to `blacknl/reelfetch`. A push to `main` updates `latest`. When the version
+in `package.json` is new, it is published too, for example as `1.1.0` and `1.1`.
+Published versions are not changed afterwards. The workflow needs a repository secret
 named `DOCKERHUB_TOKEN`, with a Docker Hub token that can read and write.
