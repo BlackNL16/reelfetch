@@ -16,9 +16,27 @@ keeps the credential out of Compose files, Portainer stacks, and Unraid
 templates.
 
 The default download folders inside the container are `/downloads/Movies` and
-`/downloads/Series`. If Sonarr or Radarr imports from the same host, give those
-containers access to the same host download directory. Keep the container path
-identical where possible; otherwise configure a Servarr remote path mapping.
+`/downloads/Series`. Change them under **Settings → General**.
+
+## Environment variables
+
+All variables are optional.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `M3U_URL` | none | Playlist address |
+| `MOVIES_DOWNLOAD_DIR` | `/downloads/Movies` | Movies folder |
+| `SERIES_DOWNLOAD_DIR` | `/downloads/Series` | Series folder |
+| `MONITOR_INTERVAL_MINUTES` | `15` | Time between playlist refreshes, from 5 to 1440 |
+| `MAX_CONCURRENT_DOWNLOADS` | `2` | Downloads at the same time. Keep this within your provider's connection limit |
+| `CONNECTION_COOLDOWN_SECONDS` | `5` | Wait after a download stops early, before the next connection |
+| `DOWNLOAD_RETRY_SECONDS` | `5,15,30,60,120` | Wait before each automatic reconnect |
+| `DOWNLOAD_DIR` | `/downloads` | Folder used for the storage indicator |
+| `DATA_DIR` | `data` in the app folder | Database folder |
+| `PORT` | `8787` | Port inside the container. The supplied health checks expect `8787` |
+
+The first four are starting values. Once settings have been saved in ReelFetch,
+the saved values are used instead.
 
 ## Docker Compose
 
@@ -28,9 +46,13 @@ The repository [`compose.yaml`](../compose.yaml) can be used directly:
 mkdir -p reelfetch/data reelfetch/downloads
 cd reelfetch
 curl -O https://raw.githubusercontent.com/BlackNL16/reelfetch/main/compose.yaml
+touch .env
 docker compose pull
 docker compose up -d
 ```
+
+The `.env` file must exist, but it can stay empty. Use it for the [environment
+variables](#environment-variables) you want to change.
 
 The supplied file uses directories beside `compose.yaml`:
 
@@ -54,7 +76,7 @@ docker run -d \
   blacknl/reelfetch:latest
 ```
 
-Use `blacknl/reelfetch:1.0.0` instead of `latest` when you want to pin a
+Use `blacknl/reelfetch:1.1.0` instead of `latest` when you want to pin a
 specific release.
 
 ## Portainer
@@ -90,6 +112,7 @@ Optional variables:
 
 - `MAX_CONCURRENT_DOWNLOADS=2`
 - `MONITOR_INTERVAL_MINUTES=15`
+- `CONNECTION_COOLDOWN_SECONDS=5`
 
 ### XML template
 
@@ -97,6 +120,45 @@ Optional variables:
 same configuration in Unraid template format. Place it in the appropriate
 Unraid user-template directory or use it as a reference when creating the
 container manually.
+
+## Sharing downloads with Sonarr and Radarr
+
+Sonarr and Radarr can only import files they can see and move. Give their
+containers the same host folder that ReelFetch uses for `/downloads`, with write
+access.
+
+The simplest setup uses the same path everywhere:
+
+```yaml
+services:
+  reelfetch:
+    volumes:
+      - /srv/media/downloads:/downloads
+  sonarr:
+    volumes:
+      - /srv/media/downloads:/downloads
+      - /srv/media/series:/series
+```
+
+If an app sees the folder under another path, enter that path under **Settings →
+Integrations**. Use the full path to the series or movies folder:
+
+| | ReelFetch | Sonarr |
+| --- | --- | --- |
+| Host folder `/srv/media/downloads` is mounted as | `/downloads` | `/data/iptv` |
+| Series folder | `/downloads/Series` | `/data/iptv/Series` |
+
+In this example, enter `/data/iptv/Series` for Sonarr. A remote path mapping in
+Sonarr or Radarr is not needed.
+
+**Test connection** places a small temporary file in the folder and asks the app
+whether it can see it. It cannot check whether the app may move files. For each
+import, ReelFetch makes the file and its folders writable for everyone, so an app
+that runs as another user can move them.
+
+Imports are fastest when the app has the downloads and its library under one
+mount, such as `/srv/media:/data`. Moving a file is then immediate. With separate
+mounts, the file has to be copied first.
 
 ## Port conflicts and reverse proxies
 
@@ -111,6 +173,18 @@ cookies work correctly:
 X-Forwarded-Proto: https
 ```
 
+Live updates use one long-running request to `/api/events`. If progress does not
+move behind a proxy, turn off response buffering for that address. In nginx:
+
+```nginx
+location /api/events {
+    proxy_pass http://HOST_IP:8787;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 ## Updates and backups
 
 Update an unpinned deployment with:
@@ -119,6 +193,10 @@ Update an unpinned deployment with:
 docker compose pull
 docker compose up -d
 ```
+
+Active downloads go back in the queue during an update, and continue from their
+partial file where the provider allows it. The [changelog](../CHANGELOG.md) lists
+what changed.
 
 Before major updates, stop ReelFetch and back up the host directory mapped to
 `/app/data`. Downloaded media under `/downloads` should be backed up according
@@ -142,3 +220,12 @@ docker inspect --format '{{json .State.Health}}' reelfetch
 If ReelFetch cannot write files, ensure the host directories mapped to
 `/app/data` and `/downloads` are writable by the container. Do not place the
 SQLite database on an unreliable network filesystem.
+
+| Problem | What to check |
+| --- | --- |
+| Another download stops when you cancel or pause one | Raise `CONNECTION_COOLDOWN_SECONDS`, for example to `15` |
+| Downloads often lose their connection | Lower `MAX_CONCURRENT_DOWNLOADS` to your provider's limit |
+| A resumed download starts from zero | The provider does not support resuming, or the file changed |
+| Sonarr or Radarr cannot see the files | Compare the mounts, and enter the path the app uses |
+| Sonarr or Radarr could not import a file | Give the app write access to the download folder, and check its log |
+| "No clear match" for an import | Add the title in Sonarr or Radarr, or match it under **Monitored** |

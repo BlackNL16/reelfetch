@@ -9,6 +9,7 @@ services:
     environment:
       MAX_CONCURRENT_DOWNLOADS: "2"
       MONITOR_INTERVAL_MINUTES: "15"
+      CONNECTION_COOLDOWN_SECONDS: "5"
     volumes:
       - /srv/reelfetch/data:/app/data
       - /srv/reelfetch/downloads:/downloads
