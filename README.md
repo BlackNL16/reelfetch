@@ -149,7 +149,11 @@ automatically.
 
 Paused, interrupted, and retried downloads continue from the partial file when
 the media server supports HTTP range requests and still reports the same file.
-Otherwise they start again from the beginning. Queue items can be paused,
+Otherwise they start again from the beginning. When a connection drops, ReelFetch
+reconnects by itself up to five times in a row before it marks the download as
+failed. After a download is stopped, it waits 5 seconds before opening the next
+connection, so the provider does not count one too many. Set
+`CONNECTION_COOLDOWN_SECONDS` to change that. Queue items can be paused,
 resumed, retried, moved to the top, or cancelled one at a time, per series, or
 all at once. Cancelling a download removes its partial file.
 

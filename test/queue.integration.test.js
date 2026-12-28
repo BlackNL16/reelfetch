@@ -16,9 +16,9 @@ function content(seed) {
   return buffer;
 }
 
-async function start(context) {
+async function start(context, env = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "reelfetch-queue-"));
-  const source = { ranges: true, etag: '"one"', body: content(1), slow: true, requests: [], dropAfter: 0 };
+  const source = { ranges: true, etag: '"one"', body: content(1), slow: true, requests: [], dropAfter: 0, limit: 0, lingering: 300, open: [] };
   const server = http.createServer((request, response) => {
     const base = `http://127.0.0.1:${server.address().port}`;
     if (request.url === "/playlist.m3u") {
@@ -38,6 +38,11 @@ async function start(context) {
     if (partial) headers["content-range"] = `bytes ${position}-${SIZE - 1}/${SIZE}`;
     response.writeHead(partial ? 206 : 200, headers);
     const { body, slow, dropAfter } = source;
+    // Like a provider that counts a closed connection for a little longer, and
+    // drops the oldest one when there are too many.
+    source.open.push(response);
+    response.on("close", () => setTimeout(() => source.open.splice(source.open.indexOf(response), 1), source.lingering));
+    if (source.limit && source.open.length > source.limit) source.open.find((item) => !item.destroyed)?.destroy();
     const timer = setInterval(() => {
       if (dropAfter && position >= dropAfter) return response.destroy();
       response.write(body.subarray(position, position + (slow ? CHUNK : SIZE)));
@@ -55,10 +60,11 @@ async function start(context) {
   app.launch = async () => {
     app.child = spawn(process.execPath, [path.join(__dirname, "..", "server.js")], {
       env: {
-        ...process.env, PORT: "0", MAX_CONCURRENT_DOWNLOADS: "1", DATA_DIR: path.join(directory, "data"),
+        ...process.env, PORT: "0", MAX_CONCURRENT_DOWNLOADS: "1", CONNECTION_COOLDOWN_SECONDS: "0", DOWNLOAD_RETRY_SECONDS: "0.1,0.1", DATA_DIR: path.join(directory, "data"),
         DOWNLOAD_DIR: directory, MOVIES_DOWNLOAD_DIR: path.join(directory, "Movies"),
         SERIES_DOWNLOAD_DIR: path.join(directory, "Series"),
-        M3U_URL: `http://127.0.0.1:${server.address().port}/playlist.m3u`
+        M3U_URL: `http://127.0.0.1:${server.address().port}/playlist.m3u`,
+        ...env
       },
       stdio: ["ignore", "pipe", "ignore"]
     });
@@ -167,16 +173,41 @@ test("starts over when the file changed or ranges are unsupported", async (conte
   assert.ok(fs.readFileSync(app.file("Movie One (2026).ts")).equals(content(2)));
 });
 
+test("cancelling one download leaves the other alone when connections are limited", async (context) => {
+  const app = await start(context, { MAX_CONCURRENT_DOWNLOADS: "2", CONNECTION_COOLDOWN_SECONDS: "0.6" });
+  app.source.limit = 2;
+  const [first] = await app.add("Movie One (2026)");
+  const [second] = await app.add("Movie Two (2026)");
+  const [third] = await app.add("Show");
+  await app.partial(first.id);
+  await app.action({ action: "cancel", ids: [second.id] });
+  await app.until(third.id, (item) => item.status === "downloading" && item.downloadedBytes > 0);
+  await app.until(first.id, (item) => item.status === "completed");
+  assert.deepEqual(offsets(app), [null]);
+  assert.equal((await app.queue()).find((item) => item.id === second.id).status, "cancelled");
+});
+
+test("reconnects by itself when the connection drops", async (context) => {
+  const app = await start(context);
+  const [job] = await app.add("Movie One (2026)");
+  await app.partial(job.id);
+  app.source.open.at(-1).destroy();
+  await app.until(job.id, (item) => item.status === "completed");
+  assert.ok(offsets(app)[1] > 0);
+  assert.ok(fs.readFileSync(app.file("Movie One (2026).ts")).equals(app.source.body));
+});
+
 test("retries a dropped download and removes the partial file on cancel", async (context) => {
   const app = await start(context);
   app.source.dropAfter = 4 * 1024 * 1024;
   const [job] = await app.add("Movie One (2026)");
   const failed = await app.until(job.id, (item) => item.status === "failed");
   assert.ok(failed.error);
+  assert.equal(offsets(app).length, 3);
   app.source.dropAfter = 0;
   assert.equal((await app.action({ action: "retry", ids: [job.id] })).body.changed, 1);
   await app.until(job.id, (item) => item.status === "completed");
-  assert.ok(offsets(app)[1] > 0);
+  assert.ok(offsets(app)[3] > 0);
   assert.ok(fs.readFileSync(app.file("Movie One (2026).ts")).equals(app.source.body));
 
   const library = async (query) => (await app.api("GET", `/api/library?${query}`)).body;

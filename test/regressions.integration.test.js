@@ -57,7 +57,7 @@ ${base}/series/${login}/3.ts`);
 
   const child = spawn(process.execPath, [path.join(__dirname, "..", "server.js")], {
     env: {
-      ...process.env, PORT: "0", DATA_DIR: dataDirectory, DOWNLOAD_DIR: directory,
+      ...process.env, PORT: "0", CONNECTION_COOLDOWN_SECONDS: "0", DATA_DIR: dataDirectory, DOWNLOAD_DIR: directory,
       M3U_URL: `http://127.0.0.1:${source.address().port}/playlist.m3u`
     },
     stdio: ["ignore", "pipe", "ignore"]

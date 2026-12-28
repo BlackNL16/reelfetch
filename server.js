@@ -80,6 +80,11 @@ const SKYHOOK_TIMEOUT = 15000;
 const SERVARR_TIMEOUT = 15000;
 const MAX_DOWNLOAD_HISTORY = 50000;
 const RESUME_OVERLAP = 1024 * 1024;
+const RETRY_PROGRESS = 5 * 1024 * 1024;
+const RETRY_DELAYS = secondsList(process.env.DOWNLOAD_RETRY_SECONDS, [5, 15, 30, 60, 120]);
+const [CONNECTION_COOLDOWN] = secondsList(process.env.CONNECTION_COOLDOWN_SECONDS, [5]);
+let connectionsFreeAt = 0;
+let queueTimer = null;
 const ACTIVE_JOB_STATUSES = new Set(["queued", "downloading", "paused"]);
 let refreshPromise = null;
 let monitorTimer = null;
@@ -98,6 +103,11 @@ function loadEnv(file) {
     const value = line.slice(index + 1).trim().replace(/^(['"])(.*)\1$/, "$2");
     if (!(key in process.env)) process.env[key] = value;
   }
+}
+
+function secondsList(value, fallback) {
+  const seconds = String(value || "").split(",").filter((item) => item.trim()).map(Number);
+  return (seconds.length && seconds.every((item) => item >= 0) ? seconds : fallback).map((item) => item * 1000);
 }
 
 function parseAttributes(line) {
@@ -1419,7 +1429,7 @@ async function openDownload(job, partial, signal) {
       return { response, offset, total: Number(range[2]) };
     }
     await response.body?.cancel();
-    if (![206, 416].includes(response.status)) throw new Error(`Download failed with ${response.status}`);
+    if (![206, 416].includes(response.status)) throw httpError(response.status);
   }
   return { response: await fetch(job.item.url, { headers: DOWNLOAD_HEADERS, signal }), offset: 0 };
 }
@@ -1436,6 +1446,8 @@ async function removePartial(job) {
 
 async function downloadJob(job) {
   job.status = "downloading";
+  delete job.retryAt;
+  delete job.retryNote;
   job.startedAt = new Date().toISOString();
   job.error = null;
   persistQueueJob(job);
@@ -1453,7 +1465,7 @@ async function downloadJob(job) {
       partial,
       AbortSignal.any([AbortSignal.timeout(4 * 60 * 60 * 1000), controller.signal])
     );
-    if (!response.ok || !response.body) throw new Error(`Download failed with ${response.status}`);
+    if (!response.ok || !response.body) throw httpError(response.status);
     const encoded = Boolean(response.headers.get("content-encoding"));
     job.totalBytes = total || (encoded ? null : Number(response.headers.get("content-length")) || null);
     job.downloadedBytes = offset;
@@ -1499,6 +1511,7 @@ async function downloadJob(job) {
     if (job.force) await fsp.rm(target, { force: true });
     await fsp.rename(partial, target);
     delete job.resume;
+    clearRetry(job);
     job.status = "completed";
     job.completedAt = new Date().toISOString();
     const media = library.find((item) => item.id === job.mediaId) || {
@@ -1521,6 +1534,7 @@ async function downloadJob(job) {
     delete job.importMessage;
     if (automaticImport(job.type) && canImport(job)) scheduleImport(job);
   } catch (error) {
+    releaseConnection();
     if (job.cancelRequested) {
       job.status = "cancelled";
       job.finishedAt = new Date().toISOString();
@@ -1530,7 +1544,7 @@ async function downloadJob(job) {
     } else if (shuttingDown) {
       job.status = "queued";
       job.recoveryNote = "Requeued during ReelFetch shutdown";
-    } else {
+    } else if (writeFailed || !isTemporary(error) || !scheduleRetry(job, error)) {
       job.status = "failed";
       job.error = error.message;
       job.finishedAt = new Date().toISOString();
@@ -1587,6 +1601,7 @@ function applyQueueAction(action, selection = {}) {
   if (action === "cancel") removeQueueJobs(waiting);
   if (action === "pause") for (const job of waiting) job.status = "paused";
   if (action === "resume") for (const job of waiting) job.status = "queued";
+  if (["pause", "resume", "retry", "top"].includes(action)) waiting.forEach(clearRetry);
   if (action === "retry") {
     const targets = new Set(queue.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).map(targetFor));
     jobs = waiting.filter((job) => {
@@ -1622,12 +1637,26 @@ function sortQueue() {
   queue.sort((left, right) => (left.order || 0) - (right.order || 0));
 }
 
+// Providers often limit connections, and keep counting one for a moment after it
+// closes. Opening the next one too soon can make them drop another download.
+function releaseConnection() {
+  connectionsFreeAt = Date.now() + CONNECTION_COOLDOWN;
+}
+
 function processQueue() {
+  clearTimeout(queueTimer);
   if (shuttingDown) return;
   const active = queue.filter((job) => job.status === "downloading").length;
   const available = MAX_CONCURRENT - active;
-  if (available <= 0) return;
-  queue.filter((job) => job.status === "queued").slice(0, available).forEach((job) => {
+  const queued = queue.filter((job) => job.status === "queued");
+  if (available <= 0 || !queued.length) return;
+  const now = Date.now();
+  const ready = now < connectionsFreeAt ? [] : queued.filter((job) => !(job.retryAt > now)).slice(0, available);
+  if (ready.length < Math.min(available, queued.length)) {
+    const next = Math.max(connectionsFreeAt, Math.min(...queued.filter((job) => !ready.includes(job)).map((job) => job.retryAt || 0)));
+    queueTimer = setTimeout(processQueue, Math.max(50, next - now));
+  }
+  ready.forEach((job) => {
     const task = downloadJob(job);
     activeDownloads.add(task);
     task.then(
@@ -1635,6 +1664,37 @@ function processQueue() {
       () => activeDownloads.delete(task)
     );
   });
+}
+
+function httpError(status) {
+  return Object.assign(new Error(`Download failed with ${status}`), { status });
+}
+
+// Dropped connections and busy servers are worth another try. A missing file or a
+// local file problem is not.
+function isTemporary(error) {
+  if (error.status) return [403, 408, 425, 429].includes(error.status) || error.status >= 500;
+  return !error.path;
+}
+
+// Puts an interrupted download back in the queue, to continue where it stopped.
+// The count starts over whenever the download gets further than before.
+function scheduleRetry(job, error) {
+  const progressed = job.downloadedBytes > (job.furthestBytes || 0) + RETRY_PROGRESS;
+  job.furthestBytes = Math.max(job.furthestBytes || 0, job.downloadedBytes);
+  job.attempts = progressed ? 1 : (job.attempts || 0) + 1;
+  if (job.attempts > RETRY_DELAYS.length) return false;
+  job.status = "queued";
+  job.retryAt = Date.now() + RETRY_DELAYS[job.attempts - 1];
+  job.retryNote = `${error.status ? error.message : "The connection was lost"}. Trying again (${job.attempts} of ${RETRY_DELAYS.length})`;
+  return true;
+}
+
+function clearRetry(job) {
+  delete job.attempts;
+  delete job.furthestBytes;
+  delete job.retryAt;
+  delete job.retryNote;
 }
 
 function selectQueueItems(media, { seasonNumbers = [], episodeIds = [] } = {}) {
@@ -2566,6 +2626,7 @@ const server = http.createServer(async (request, response) => {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearTimeout(queueTimer);
   if (monitorTimer) clearInterval(monitorTimer);
   if (cleanupTimer) clearInterval(cleanupTimer);
   for (const client of clients) client.end();

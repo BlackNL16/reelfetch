@@ -896,6 +896,7 @@ function renderQueueItem(job, { nested = false } = {}) {
             ${showProgress ? `<div class="progress ${job.status === "paused" ? "is-paused" : ""}"><span style="width:${queueProgress(job)}%"></span></div>` : ""}
             <div class="queue-stats">${queueStats(job)}</div>
             ${job.status === "completed" && job.importStatus ? `<p class="queue-import is-${job.importStatus}">${escapeHtml(importText(job))}</p>` : ""}
+            ${job.status === "queued" && job.retryNote ? `<p class="queue-import is-waiting">${escapeHtml(job.retryNote)}</p>` : ""}
             ${job.status === "failed" && job.error ? `<p class="queue-error">${escapeHtml(job.error)}</p>` : ""}
           </article>`;
 }
@@ -954,7 +955,7 @@ function renderQueue() {
   return `
     <section class="queue-page" id="queue-page">
       ${state.queue.length ? `
-        ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || '<p class="queue-none">Nothing is downloading right now.</p>', waitingActions)}
+        ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || `<p class="queue-none">${waiting.some((job) => job.status === "queued") ? "The next download starts in a few seconds." : "Nothing is downloading right now."}</p>`, waitingActions)}
         ${failed.length ? renderQueueSection("Failed", failed.length, failed.map((job) => renderQueueItem(job)).join(""), '<button data-queue-action="retry" data-failed>Retry all</button><button data-clear="failed">Clear failed</button>') : ""}
         ${waiting.length ? renderQueueSection("Up next", waiting.length, [...groups].map(renderWaitingGroup).join("")) : ""}
         ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map((job) => renderQueueItem(job)).join("")}${finished.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finished.length}`}</button>` : ""}`, `${canManageMonitoring() && finished.some((job) => job.canImport) ? '<button data-queue-action="import" data-all>Import all</button>' : ""}<button data-clear="completed,cancelled">Clear finished</button>`) : ""}`
