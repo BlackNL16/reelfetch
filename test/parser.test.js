@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   parseM3U,
+  queryLibrary,
   relinkMonitoredMovies,
   classifyEntry,
   episodeInfo,
@@ -70,6 +71,30 @@ test("detects adult content from groups and titles without broad false positives
   assert.equal(isAdultEntry("Drama", "Sex Education"), false);
   assert.equal(isAdultEntry("Action", "The Adult in the Room"), false);
   assert.equal(isAdultEntry("Comedy", "Normal Movie"), false);
+});
+
+test("searches, filters, sorts, and pages the library", () => {
+  const library = parseM3U(`#EXTM3U
+#EXTINF:-1 group-title="Drama Movies",Amélie & Friends (2001)
+http://example.test/movie/1.mp4
+#EXTINF:-1 group-title="Drama Movies",Bright Harbor (2024)
+http://example.test/movie/2.mp4
+#EXTINF:-1 group-title="Action Movies",Harbor Chase (2010)
+http://example.test/movie/3.mp4
+#EXTINF:-1 group-title="Series",Harbor Town S01E01
+http://example.test/series/4.mp4`);
+  const query = (params) => queryLibrary(library, new URLSearchParams(params));
+  const titles = (params) => query(params).items.map((item) => item.title);
+
+  assert.equal(query({}).items.length, 4);
+  assert.deepEqual(titles({ search: "amelie friends" }), ["Amélie & Friends (2001)"]);
+  assert.deepEqual(titles({ search: "harbor", type: "movie", sort: "year" }), ["Bright Harbor (2024)", "Harbor Chase (2010)"]);
+  assert.deepEqual(query({ search: "harbor", type: "movie" }).matches, { movie: 2, series: 1 });
+  assert.deepEqual(query({ search: "harbor" }).counts, { movie: 3, series: 1 });
+  assert.deepEqual(query({ type: "movie" }).groups, ["Action Movies", "Drama Movies"]);
+  assert.deepEqual(titles({ group: "Drama Movies" }), ["Amélie & Friends (2001)", "Bright Harbor (2024)"]);
+  assert.deepEqual([titles({ limit: "3" }).length, titles({ limit: "3", offset: "3" }).length, query({ limit: "3" }).total], [3, 1, 4]);
+  assert.equal(titles({ limit: "-5", offset: "x" }).length, 4);
 });
 
 test("carries the adult flag onto grouped series", () => {

@@ -18,46 +18,30 @@ const icons = {
   settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></svg>'
 };
 
-const demoLibrary = [
-  movie("m1", "The Silent Meridian", 2025, "Science Fiction", "#b85d4b"),
-  movie("m2", "After the Flood", 2024, "Drama", "#3a7c85"),
-  movie("m3", "Northbound", 2023, "Thriller", "#4a5d72"),
-  movie("m4", "The Last Archive", 2025, "Mystery", "#8a6348"),
-  series("s1", "Harbor Lights", 3, 24, "Drama", "#244f63"),
-  series("s2", "Signal Lost", 2, 16, "Science Fiction", "#74535f"),
-  series("s3", "Paper Kingdom", 4, 38, "Crime", "#6c6044"),
-  series("s4", "Low Orbit", 1, 8, "Adventure", "#804b3c")
-];
-
-function movie(id, title, year, group, color) {
-  return { id, type: "movie", title, displayTitle: title, year, group, genres: [group], logo: "", color, items: [{ id: `${id}-file`, title, url: "" }] };
-}
-
-function series(id, title, seasonCount, episodeCount, group, color) {
-  const seasons = Array.from({ length: seasonCount }, (_, index) => index + 1);
-  const items = Array.from({ length: episodeCount }, (_, index) => ({
-    id: `${id}-${index}`,
-    title: `${title} S${String(Math.floor(index / Math.ceil(episodeCount / seasonCount)) + 1).padStart(2, "0")}E${String(index + 1).padStart(2, "0")}`,
-    season: Math.floor(index / Math.ceil(episodeCount / seasonCount)) + 1,
-    episode: index + 1,
-    url: ""
-  }));
-  return { id, type: "series", title, displayTitle: title, year: 2022, group, genres: [group], logo: "", color, seasons, episodeCount, items };
-}
+const PAGE_SIZE = 80;
+const ROUTES = { library: "library", movies: "movie", series: "series", queue: "queue", monitored: "monitor" };
+const LIBRARY_VIEWS = { library: "all", movie: "movie", series: "series" };
 
 const state = {
   library: [],
+  total: 0,
+  nextOffset: 0,
+  counts: { movie: 0, series: 0 },
+  matches: { movie: 0, series: 0 },
+  groups: [],
   meta: {},
-  selectedType: "movie",
-  selectedId: null,
+  selectedType: "all",
+  selected: null,
+  detailOpen: false,
   search: "",
   genre: "all",
   sort: "title",
   queue: [],
   details: new Map(),
   loading: true,
+  loadingMore: false,
+  loadMoreFailed: false,
   refreshing: false,
-  usingDemo: false,
   settingsOpen: false,
   settingsTab: "general",
   activeNav: "library",
@@ -91,8 +75,9 @@ const state = {
   expandedSeason: null,
   selectedEpisodes: new Map(),
   forceDownload: false,
-  users: []
-  ,
+  users: [],
+  queueExpanded: new Set(),
+  showAllFinished: false,
   monitored: [],
   monitoringId: null,
   matchDialog: null
@@ -101,6 +86,22 @@ const state = {
 const app = document.querySelector("#app");
 let settingsDirty = false;
 let pendingSettingsTab = null;
+let searchTimer = null;
+let libraryRequest = 0;
+const loadMoreObserver = new IntersectionObserver((entries) => {
+  if (entries.some((entry) => entry.isIntersecting)) loadMore();
+}, { rootMargin: "800px" });
+
+app.addEventListener("click", (event) => {
+  const link = event.target.closest("[data-view]");
+  if (link) window.location.hash = `#/${link.dataset.view}`;
+  const card = event.target.closest("[data-media]");
+  if (card) selectMedia(card.dataset.media);
+});
+window.addEventListener("hashchange", applyRoute);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.detailOpen && !state.settingsOpen && !state.matchDialog) closeDetail();
+});
 
 function escapeHtml(value = "") {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -113,20 +114,9 @@ function posterStyle(item) {
   return `--poster-a:hsl(${hue} 30% 22%);--poster-b:hsl(${(hue + 36) % 360} 38% 42%)`;
 }
 
-function filteredLibrary() {
-  return state.library
-    .filter((item) => item.type === state.selectedType)
-    .filter((item) => state.genre === "all" || item.group === state.genre)
-    .filter((item) => item.title.toLowerCase().includes(state.search.toLowerCase()))
-    .sort((a, b) => state.sort === "year"
-      ? (b.year || 0) - (a.year || 0)
-      : a.title.localeCompare(b.title));
-}
 
 function selectedMedia() {
-  const visible = filteredLibrary();
-  const summary = state.library.find((item) => item.id === state.selectedId) || visible[0] || null;
-  return summary ? state.details.get(summary.id) || summary : null;
+  return state.selected ? state.details.get(state.selected.id) || state.selected : null;
 }
 
 function monitoredFor(mediaId) {
@@ -139,6 +129,36 @@ function canManageMonitoring() {
 
 function queueCount() {
   return state.queue.filter(isActiveJob).length;
+}
+
+function queueSpeed() {
+  return state.queue.reduce((total, job) => total + (job.status === "downloading" ? job.speed || 0 : 0), 0);
+}
+
+function formatNumber(value) {
+  return Number(value || 0).toLocaleString();
+}
+
+function formatDuration(seconds) {
+  if (seconds < 60) return "less than a minute";
+  const minutes = Math.round(seconds / 60);
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function toast(message, { error = false, view = "", action = "" } = {}) {
+  let list = document.querySelector("#toasts");
+  if (!list) {
+    list = document.createElement("div");
+    list.id = "toasts";
+    list.setAttribute("role", "status");
+    list.setAttribute("aria-live", "polite");
+    document.body.append(list);
+  }
+  const item = document.createElement("div");
+  item.className = `toast ${error ? "is-error" : ""}`;
+  item.innerHTML = `<span>${escapeHtml(message)}</span>${view ? `<a href="#/${view}">${escapeHtml(action)}</a>` : ""}`;
+  list.append(item);
+  setTimeout(() => item.remove(), error ? 8000 : 5000);
 }
 
 function formatBytes(bytes) {
@@ -162,26 +182,28 @@ function mediaPoster(item, large = false) {
 }
 
 function render() {
-  const visible = filteredLibrary();
-  const renderedItems = visible.slice(0, 80);
-  const selected = selectedMedia();
-  const genres = [...new Set(state.library.filter((item) => item.type === state.selectedType).map((item) => item.group))].sort();
-  const movies = state.library.filter((item) => item.type === "movie").length;
-  const seriesCount = state.library.filter((item) => item.type === "series").length;
   const activeNav = state.settingsOpen ? "settings" : state.activeNav;
+  const libraryView = state.activeNav in LIBRARY_VIEWS;
   const monitoredCount = state.monitored.filter((item) => item.enabled).length;
-  const monitoringView = state.activeNav === "monitor";
+  const [title, subtitle] = {
+    queue: ["Queue", '<span id="queue-summary"></span>'],
+    monitor: ["Monitored", `${monitoredCount} titles watched for new availability`]
+  }[state.activeNav] || [
+    { all: "Library", movie: "Movies", series: "Series" }[state.selectedType],
+    '<span id="library-summary"></span>'
+  ];
+  const view = captureView();
 
   app.innerHTML = `
     <div class="shell">
       <aside class="sidebar">
         <div class="brand"><span class="brand-mark">${icons.download}</span><span>ReelFetch</span></div>
         <nav>
-          <button class="nav-item ${activeNav === "library" ? "active" : ""}" data-nav="library">${icons.library}<span>Library</span></button>
-          <button class="nav-item ${activeNav === "movie" ? "active" : ""}" data-type-link="movie">${icons.movie}<span>Movies</span><small>${movies}</small></button>
-          <button class="nav-item ${activeNav === "series" ? "active" : ""}" data-type-link="series">${icons.series}<span>Series</span><small>${seriesCount}</small></button>
-          <button class="nav-item ${activeNav === "queue" ? "active" : ""}" data-scroll-queue="queue">${icons.queue}<span>Queue</span><small id="queue-count">${queueCount()}</small></button>
-          <button class="nav-item ${activeNav === "monitor" ? "active" : ""}" data-nav="monitor">${icons.activity}<span>Monitored</span><small>${monitoredCount}</small></button>
+          <button class="nav-item ${activeNav === "library" ? "active" : ""}" data-view="library">${icons.library}<span>Library</span></button>
+          <button class="nav-item ${activeNav === "movie" ? "active" : ""}" data-view="movies">${icons.movie}<span>Movies</span><small id="movie-count"></small></button>
+          <button class="nav-item ${activeNav === "series" ? "active" : ""}" data-view="series">${icons.series}<span>Series</span><small id="series-count"></small></button>
+          <button class="nav-item ${activeNav === "queue" ? "active" : ""}" data-view="queue">${icons.queue}<span>Queue</span><small id="queue-count"></small></button>
+          <button class="nav-item ${activeNav === "monitor" ? "active" : ""}" data-view="monitored">${icons.activity}<span>Monitored</span><small>${monitoredCount}</small></button>
           ${state.auth.user?.role === "admin" ? `<button class="nav-item settings-link ${activeNav === "settings" ? "active" : ""}" id="open-settings">${icons.settings}<span>Settings</span></button>` : ""}
         </nav>
         <div class="sidebar-foot" id="sidebar-foot">
@@ -192,12 +214,12 @@ function render() {
       <main>
         <header class="topbar">
           <div>
-            <h1>${monitoringView ? "Monitored" : "Library"}</h1>
-            <p>${monitoringView ? `${monitoredCount} titles watched for new availability` : state.loading ? "Reading your playlist…" : `${state.library.length} titles ready to browse`}</p>
+            <h1>${title}</h1>
+            <p>${subtitle}</p>
           </div>
           <div class="header-actions">
-            <label class="search">${icons.search}<input id="search" type="search" value="${escapeHtml(state.search)}" placeholder="Search your library" aria-label="Search your library"></label>
-            <button class="icon-button" id="refresh" title="Refresh library" ${state.refreshing ? "disabled" : ""}>${icons.refresh}</button>
+            ${libraryView ? `<label class="search">${icons.search}<input id="search" type="search" value="${escapeHtml(state.search)}" placeholder="Search movies and series" aria-label="Search movies and series"></label>` : ""}
+            ${state.activeNav === "queue" ? "" : `<button class="icon-button" id="refresh" title="Refresh library" aria-label="Refresh library" ${state.refreshing ? "disabled" : ""}>${icons.refresh}</button>`}
             ${state.auth.mode === "forms" || state.auth.mode === "oidc" ? `<div class="user-menu"><span>${escapeHtml(state.auth.user?.displayName || state.auth.user?.username || "")}<small>${escapeHtml(state.auth.user?.role || "")}</small></span><a class="logout-button" href="/auth/logout">Log out</a></div>` : ""}
           </div>
         </header>
@@ -205,44 +227,23 @@ function render() {
 
         <div id="source-notice">${renderSourceNotice()}</div>
 
-        ${monitoringView ? renderMonitoredWorkspace() : `<section class="workspace">
+        ${state.activeNav === "monitor" ? renderMonitoredWorkspace() : state.activeNav === "queue" ? renderQueue() : `<section class="workspace">
           <div class="library-panel">
             <div class="toolbar">
-              <div class="segmented" role="tablist">
-                <button class="${state.selectedType === "movie" ? "active" : ""}" data-type="movie">Movies <span>${movies}</span></button>
-                <button class="${state.selectedType === "series" ? "active" : ""}" data-type="series">Series <span>${seriesCount}</span></button>
-              </div>
+              <div class="segmented" id="type-tabs"></div>
               <div class="filters">
-                <select id="genre" aria-label="Filter by genre">
-                  <option value="all">All genres</option>
-                  ${genres.map((genre) => `<option ${state.genre === genre ? "selected" : ""}>${escapeHtml(genre)}</option>`).join("")}
-                </select>
+                <select id="genre" aria-label="Filter by group"></select>
                 <select id="sort" aria-label="Sort library">
                   <option value="title" ${state.sort === "title" ? "selected" : ""}>Title A–Z</option>
-                  <option value="year" ${state.sort === "year" ? "selected" : ""}>Recently added</option>
+                  <option value="year" ${state.sort === "year" ? "selected" : ""}>Newest release</option>
                 </select>
               </div>
             </div>
-
-            <div class="results-line"><span>${visible.length} ${state.selectedType === "movie" ? "movies" : "series"}</span><small>${visible.length > renderedItems.length ? `Showing first ${renderedItems.length} · refine filters for more` : state.usingDemo ? "Preview catalog" : "From your M3U source"}</small></div>
-
-            <div class="media-grid">
-              ${state.loading ? Array.from({ length: 8 }, () => '<div class="media-card skeleton"><div></div><span></span><small></small></div>').join("") : ""}
-              ${!state.loading && !visible.length ? `
-                <div class="empty-state">${icons.search}<h2>No titles found</h2><p>Adjust your search or filters and try again.</p></div>` : ""}
-              ${renderedItems.map((item) => `
-                <button class="media-card ${selected?.id === item.id ? "selected" : ""}" data-media="${item.id}">
-                  ${mediaPoster(item)}
-                  <span class="media-title">${escapeHtml(item.title)}</span>
-                  <span class="media-meta">${item.year || "Year unknown"} · ${item.type === "series" ? `${item.episodeCount} episodes` : escapeHtml(item.group)}</span>
-                </button>`).join("")}
-            </div>
+            <div class="results-line" id="results-line"></div>
+            <div class="media-grid" id="media-grid"></div>
+            <div id="load-more"></div>
           </div>
-
-          <aside class="inspector">
-            ${selected ? renderInspector(selected) : '<div class="inspector-empty"><p>Select a title to see its details.</p></div>'}
-            ${renderQueue()}
-          </aside>
+          <aside class="inspector ${state.detailOpen ? "is-open" : ""}" id="inspector" aria-label="Title details"></aside>
         </section>`}
       </main>
       ${state.settingsOpen ? renderSettings() : ""}
@@ -250,10 +251,107 @@ function render() {
     ${state.matchDialog ? renderMatchDialog() : ""}`;
 
   bindEvents();
+  updateCounts();
+  updateQueueSummary();
+  if (libraryView) updateLibraryView();
+  restoreView(view);
+}
+
+// render() replaces the page, so keep the reader's place and search cursor.
+function captureView() {
+  const search = document.activeElement?.id === "search" ? document.activeElement : null;
+  return {
+    inspector: document.querySelector("#inspector")?.scrollTop || 0,
+    cursor: search ? [search.selectionStart, search.selectionEnd] : null
+  };
+}
+
+function restoreView(view) {
+  const inspector = document.querySelector("#inspector");
+  if (inspector) inspector.scrollTop = view.inspector;
+  if (!view.cursor) return;
+  const search = document.querySelector("#search");
+  search?.focus();
+  search?.setSelectionRange(...view.cursor);
+}
+
+function setText(selector, text) {
+  const element = document.querySelector(selector);
+  if (element) element.textContent = text;
+}
+
+function updateCounts() {
+  setText("#movie-count", formatNumber(state.counts.movie));
+  setText("#series-count", formatNumber(state.counts.series));
+  setText("#library-summary", state.loading && !state.total
+    ? "Reading your playlist…"
+    : `${formatNumber(state.selectedType === "all" ? state.counts.movie + state.counts.series : state.counts[state.selectedType])} titles`);
+}
+
+function renderCard(item) {
+  return `
+                <button class="media-card ${state.selected?.id === item.id ? "selected" : ""}" data-media="${escapeHtml(item.id)}">
+                  ${mediaPoster(item)}
+                  <span class="media-title">${escapeHtml(item.title)}</span>
+                  <span class="media-meta">${[item.year, item.type === "series" ? `${item.episodeCount} episodes` : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
+                </button>`;
+}
+
+function renderEmptyLibrary() {
+  if (state.meta.error) return `<div class="empty-state">${icons.library}<h2>The library could not be loaded</h2><p>Check the message above and try again.</p></div>`;
+  if (state.meta.sourceConfigured === false) return `<div class="empty-state">${icons.library}<h2>No playlist yet</h2><p>An administrator can add the M3U address in Settings.</p></div>`;
+  return `<div class="empty-state">${icons.search}<h2>No titles found</h2><p>Adjust your search or filters and try again.</p></div>`;
+}
+
+// Refreshes everything that depends on the current search and filters, without
+// touching the search box or the menus around it.
+function updateLibraryView() {
+  const tabs = document.querySelector("#type-tabs");
+  if (!tabs) return;
+  tabs.innerHTML = [
+    ["library", "All", state.matches.movie + state.matches.series],
+    ["movies", "Movies", state.matches.movie],
+    ["series", "Series", state.matches.series]
+  ].map(([view, label, count]) => `<button class="${ROUTES[view] === state.activeNav ? "active" : ""}" data-view="${view}" aria-pressed="${ROUTES[view] === state.activeNav}">${label} <span>${formatNumber(count)}</span></button>`).join("");
+  document.querySelector("#genre").innerHTML = `<option value="all">All groups</option>${state.groups.map((group) => `<option value="${escapeHtml(group)}" ${state.genre === group ? "selected" : ""}>${escapeHtml(group)}</option>`).join("")}`;
+  document.querySelector("#media-grid").innerHTML = state.loading
+    ? Array.from({ length: 12 }, () => '<div class="media-card skeleton"><div></div><span></span><small></small></div>').join("")
+    : state.library.length ? state.library.map(renderCard).join("") : renderEmptyLibrary();
+  updateResults();
+  updateInspector();
+}
+
+function updateResults() {
+  const line = document.querySelector("#results-line");
+  if (!line) return;
+  line.innerHTML = state.loading ? "<span>Loading…</span>" : `<span>${formatNumber(state.total)} ${state.total === 1 ? "title" : "titles"}</span>`;
+  const more = document.querySelector("#load-more");
+  loadMoreObserver.disconnect();
+  if (state.loading || state.nextOffset >= state.total) {
+    more.innerHTML = "";
+    return;
+  }
+  more.innerHTML = `<button class="secondary-button" id="load-more-button">${state.loadMoreFailed ? "Could not load more. Try again" : state.loadingMore ? "Loading more…" : "Load more"}</button>`;
+  document.querySelector("#load-more-button").addEventListener("click", loadMore);
+  if (!state.loadMoreFailed && !state.loadingMore) loadMoreObserver.observe(more);
+}
+
+function updateInspector({ keepScroll = true } = {}) {
+  const inspector = document.querySelector("#inspector");
+  if (!inspector) return;
+  const scrollTop = keepScroll ? inspector.scrollTop : 0;
+  const selected = selectedMedia();
+  inspector.classList.toggle("is-open", state.detailOpen && Boolean(selected));
+  inspector.innerHTML = selected
+    ? `<button class="inspector-close" id="close-detail">${icons.close}<span>Back to titles</span></button>${renderInspector(selected)}`
+    : '<div class="inspector-empty"><p>Select a title to see its details.</p></div>';
+  inspector.scrollTop = scrollTop;
+  bindInspectorEvents();
 }
 
 function renderSidebarFoot() {
   return `
+          <button class="download-status" id="download-status" data-view="queue" hidden></button>
           ${renderStorage()}
           <div class="server-line"><span class="status-dot ${state.meta.error ? "error" : ""}"></span><span>${state.meta.error ? "Source unavailable" : "Server online"}</span></div>
           <small>${state.meta.refreshedAt ? `Synced ${new Date(state.meta.refreshedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting for first sync"}</small>
@@ -264,7 +362,7 @@ function renderSourceNotice() {
   return `
         ${state.meta.error ? `
           <div class="notice">
-            <div><strong>Could not reach the playlist source.</strong><span>${escapeHtml(state.meta.error)}${state.usingDemo ? " Preview data is shown so you can still explore the interface." : ""}</span></div>
+            <div><strong>Could not reach the playlist source.</strong><span>${escapeHtml(state.meta.error)}</span></div>
             <button id="notice-refresh">Try again</button>
           </div>` : ""}
   `;
@@ -508,12 +606,14 @@ function renderInspector(item) {
         <div class="season-browser">
           ${!hasEpisodes ? `<div class="episode-loading">Loading episode list…</div>` : seasons.map((season) => renderSeason(item, season, selectedIds)).join("")}
         </div>` : ""}
+      <div class="detail-footer">
       <label class="download-override">
         <input id="force-download" type="checkbox" ${state.forceDownload ? "checked" : ""}>
         <span class="override-check">${icons.check}</span>
         <span><strong>Override completed download</strong><small>Download again and replace the destination file after completion.</small></span>
       </label>
-      <button class="primary-button ${state.forceDownload ? "is-override" : ""}" id="add-queue" ${state.usingDemo || (item.type === "series" && !selectedCount) ? "disabled" : ""}>${icons.download}<span>${state.forceDownload ? (item.type === "series" ? `Download ${selectedCount} episode${selectedCount === 1 ? "" : "s"} again` : "Download again") : (item.type === "series" ? `Add ${selectedCount} episode${selectedCount === 1 ? "" : "s"} to queue` : "Add to queue")}</span></button>
+      <button class="primary-button ${state.forceDownload ? "is-override" : ""}" id="add-queue" ${item.type === "series" && !selectedCount ? "disabled" : ""}>${icons.download}<span>${state.forceDownload ? (item.type === "series" ? `Download ${selectedCount} episode${selectedCount === 1 ? "" : "s"} again` : "Download again") : (item.type === "series" ? `Add ${selectedCount} episode${selectedCount === 1 ? "" : "s"} to queue` : "Add to queue")}</span></button>
+      </div>
     </section>`;
 }
 
@@ -630,16 +730,6 @@ function isActiveJob(job) {
   return ["queued", "downloading", "paused"].includes(job.status);
 }
 
-// Running downloads first, then recent failures, the next ones in line, and the
-// latest finished.
-function visibleQueueJobs() {
-  const withStatus = (status) => state.queue.filter((job) => job.status === status);
-  const running = withStatus("downloading");
-  const finished = state.queue.filter((job) => !isActiveJob(job) && job.status !== "failed").reverse();
-  const others = [...withStatus("failed").reverse().slice(0, 2), ...withStatus("queued"), ...withStatus("paused"), ...finished];
-  return [...running, ...others.slice(0, Math.max(0, 6 - running.length))];
-}
-
 function queueProgress(job) {
   if (job.totalBytes) return Math.min(100, job.downloadedBytes / job.totalBytes * 100);
   if (job.status === "completed") return 100;
@@ -647,123 +737,158 @@ function queueProgress(job) {
 }
 
 function queueStats(job) {
-  return `<span>${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` / ${formatBytes(job.totalBytes)}` : ""}</span><span>${job.speed ? `${formatBytes(job.speed)}/s` : job.status}</span>`;
+  const size = `${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` of ${formatBytes(job.totalBytes)}` : ""}`;
+  if (job.status === "completed") return `<span>${formatBytes(job.totalBytes || job.downloadedBytes)}</span>`;
+  if (job.status !== "downloading") return job.downloadedBytes ? `<span>${size}</span>` : "";
+  const remaining = job.speed && job.totalBytes ? (job.totalBytes - job.downloadedBytes) / job.speed : null;
+  return `<span>${size}</span><span>${job.speed ? `${formatBytes(job.speed)}/s` : "Starting…"}${remaining === null ? "" : ` · ${formatDuration(remaining)} left`}</span>`;
 }
 
 function queueButton(action, title, icon, attributes) {
   return `<button data-queue-action="${action}" ${attributes} title="${title}" aria-label="${title}">${icons[icon]}</button>`;
 }
 
-function renderQueueItem(job) {
+function episodeLabel(job) {
+  return job.type === "series" && job.season
+    ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}`
+    : "";
+}
+
+function renderQueueItem(job, { nested = false } = {}) {
   const id = `data-id="${job.id}"`;
+  const waiting = ["queued", "paused"].includes(job.status);
   const buttons = [
-    ["queued", "paused"].includes(job.status) && queueButton("top", "Move to top", "top", id),
+    waiting && queueButton("top", "Move to top", "top", id),
     ["queued", "downloading"].includes(job.status) && queueButton("pause", "Pause", "pause", id),
     job.status === "paused" && queueButton("resume", "Resume", "play", id),
     ["failed", "cancelled"].includes(job.status) && queueButton("retry", "Retry", "refresh", id),
     isActiveJob(job) && queueButton("cancel", "Cancel", "close", id)
   ].filter(Boolean).join("");
-  const label = job.type === "series" && job.season
-    ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}`
-    : escapeHtml(job.status);
+  const showProgress = job.status === "downloading" || (waiting && job.downloadedBytes > 0);
+  const episode = episodeLabel(job);
   return `
-            <article class="queue-item" data-job="${job.id}">
-              <div class="queue-row">
-                <div><strong>${escapeHtml(job.parentTitle)}</strong><small>${label}</small></div>
-                <span class="queue-actions">${isActiveJob(job) ? "" : `<span class="job-state ${job.status}">${job.status}</span>`}${buttons}</span>
-              </div>
-              <div class="progress ${job.status === "paused" ? "is-paused" : ""}"><span style="width:${queueProgress(job)}%"></span></div>
-              <div class="queue-stats">${queueStats(job)}</div>
-              ${job.status === "failed" && job.error ? `<p class="queue-error">${escapeHtml(job.error)}</p>` : ""}
-            </article>`;
+          <article class="queue-item" data-job="${job.id}">
+            <div class="queue-row">
+              <div class="queue-title"><strong>${nested && episode ? episode : escapeHtml(job.parentTitle)}</strong>${!nested && episode ? `<span>${episode}</span>` : ""}</div>
+              <span class="queue-actions">${["queued", "downloading"].includes(job.status) ? "" : `<span class="job-state ${job.status}">${job.status}</span>`}${buttons}</span>
+            </div>
+            ${showProgress ? `<div class="progress ${job.status === "paused" ? "is-paused" : ""}"><span style="width:${queueProgress(job)}%"></span></div>` : ""}
+            <div class="queue-stats">${queueStats(job)}</div>
+            ${job.status === "failed" && job.error ? `<p class="queue-error">${escapeHtml(job.error)}</p>` : ""}
+          </article>`;
 }
 
-// One row per series with several unfinished episodes, to act on all of them.
-function renderQueueSeries() {
-  const groups = new Map();
-  for (const job of state.queue.filter((item) => item.type === "series" && isActiveJob(item))) {
-    groups.set(job.mediaId, [...(groups.get(job.mediaId) || []), job]);
-  }
-  const rows = [...groups].filter(([, jobs]) => jobs.length > 1);
-  if (!rows.length) return "";
+// Waiting episodes of one series share a row that opens to show them all.
+function renderWaitingGroup([mediaId, jobs]) {
+  if (jobs.length === 1) return renderQueueItem(jobs[0]);
+  const media = `data-media-id="${escapeHtml(mediaId)}"`;
+  const paused = jobs.filter((job) => job.status === "paused").length;
+  const expanded = state.queueExpanded.has(mediaId);
   return `
-      <div class="queue-series">
-        <h4>By series</h4>
-        ${rows.map(([mediaId, jobs]) => {
-          const media = `data-media-id="${escapeHtml(mediaId)}"`;
-          const paused = jobs.every((job) => job.status === "paused");
-          return `
-        <div class="queue-row">
-          <div><strong>${escapeHtml(jobs[0].parentTitle)}</strong><small>${jobs.length} episodes</small></div>
-          <span class="queue-actions">
-            ${queueButton("top", "Move series to top", "top", media)}
-            ${paused ? queueButton("resume", "Resume series", "play", media) : queueButton("pause", "Pause series", "pause", media)}
-            ${queueButton("cancel", "Cancel series", "close", media)}
-          </span>
-        </div>`;
-        }).join("")}
-      </div>`;
+          <article class="queue-group ${expanded ? "expanded" : ""}">
+            <div class="queue-row">
+              <button class="queue-expand" data-expand-queue="${escapeHtml(mediaId)}" aria-expanded="${expanded}">
+                <span class="season-chevron">${icons.chevron}</span>
+                <span class="queue-title"><strong>${escapeHtml(jobs[0].parentTitle)}</strong><span>${jobs.length} episodes · next ${episodeLabel(jobs[0]) || "episode"}</span></span>
+              </button>
+              <span class="queue-actions">
+                ${paused ? `<span class="job-state paused">${paused === jobs.length ? "Paused" : `${paused} paused`}</span>` : ""}
+                ${queueButton("top", "Move series to top", "top", media)}
+                ${paused === jobs.length ? queueButton("resume", "Resume series", "play", media) : queueButton("pause", "Pause series", "pause", media)}
+                ${queueButton("cancel", "Cancel series", "close", media)}
+              </span>
+            </div>
+            ${expanded ? `<div class="queue-episodes">${jobs.map((job) => renderQueueItem(job, { nested: true })).join("")}</div>` : ""}
+          </article>`;
+}
+
+function renderQueueSection(title, count, content, actions = "") {
+  return `
+        <section class="queue-section">
+          <header><h2>${title}</h2><span>${formatNumber(count)}</span><div>${actions}</div></header>
+          <div class="queue-list">${content}</div>
+        </section>`;
 }
 
 function renderQueue() {
-  const jobs = visibleQueueJobs();
-  const count = (status) => state.queue.filter((job) => job.status === status).length;
-  const active = count("downloading");
-  const waiting = count("queued");
-  const paused = count("paused");
-  const failed = count("failed");
-  const finished = state.queue.length - active - waiting - paused;
-  const hidden = state.queue.filter(isActiveJob).length - jobs.filter(isActiveJob).length;
-  const summary = [
-    active && `${active} active`,
-    waiting && `${waiting} waiting`,
-    paused && `${paused} paused`,
-    failed && `${failed} failed`
-  ].filter(Boolean).join(" · ");
-  const bulk = [
-    active + waiting > 0 && '<button data-queue-action="pause" data-all>Pause all</button>',
-    paused > 0 && '<button data-queue-action="resume" data-all>Resume all</button>',
-    failed > 0 && '<button data-queue-action="retry" data-failed>Retry failed</button>',
-    waiting + paused > 0 && '<button data-queue-action="cancel" data-all data-waiting>Cancel waiting</button>',
-    finished > 0 && '<button id="clear-finished">Clear finished</button>'
+  const withStatus = (...statuses) => state.queue.filter((job) => statuses.includes(job.status));
+  const running = withStatus("downloading");
+  const waiting = withStatus("queued", "paused");
+  const failed = withStatus("failed").reverse();
+  const finished = withStatus("completed", "cancelled")
+    .sort((left, right) => new Date(right.completedAt || right.finishedAt || 0) - new Date(left.completedAt || left.finishedAt || 0));
+  const groups = new Map();
+  for (const job of waiting) {
+    const key = job.type === "series" ? job.mediaId : job.id;
+    groups.set(key, [...(groups.get(key) || []), job]);
+  }
+  const visibleFinished = state.showAllFinished ? finished : finished.slice(0, 10);
+  const pausable = state.queue.some((job) => ["queued", "downloading"].includes(job.status));
+  const waitingActions = [
+    pausable && '<button data-queue-action="pause" data-all>Pause all</button>',
+    waiting.some((job) => job.status === "paused") && '<button data-queue-action="resume" data-all>Resume all</button>',
+    waiting.length > 0 && '<button data-queue-action="cancel" data-all data-waiting>Cancel waiting</button>'
   ].filter(Boolean).join("");
   return `
-    <section class="queue-panel" id="queue-panel">
-      <div class="queue-heading"><div><h3>Download queue</h3><span>${summary || `${state.queue.length} items`}</span></div>${icons.queue}</div>
-      ${bulk ? `<div class="queue-bulk">${bulk}</div>` : ""}
-      <div class="queue-list">
-        ${!jobs.length ? `<div class="queue-empty">${icons.folder}<p>Your queue is quiet.</p><small>Add a movie or series to begin.</small></div>` : ""}
-        ${jobs.map(renderQueueItem).join("")}
-        ${hidden > 0 ? `<p class="queue-more">${hidden} more in the queue</p>` : ""}
-      </div>
-      ${renderQueueSeries()}
+    <section class="queue-page" id="queue-page">
+      ${state.queue.length ? `
+        ${renderQueueSection("Downloading", running.length, running.map((job) => renderQueueItem(job)).join("") || '<p class="queue-none">Nothing is downloading right now.</p>', waitingActions)}
+        ${failed.length ? renderQueueSection("Failed", failed.length, failed.map((job) => renderQueueItem(job)).join(""), '<button data-queue-action="retry" data-failed>Retry all</button><button data-clear="failed">Clear failed</button>') : ""}
+        ${waiting.length ? renderQueueSection("Up next", waiting.length, [...groups].map(renderWaitingGroup).join("")) : ""}
+        ${finished.length ? renderQueueSection("Finished", finished.length, `${visibleFinished.map((job) => renderQueueItem(job)).join("")}${finished.length > 10 ? `<button class="queue-show-all" id="toggle-finished">${state.showAllFinished ? "Show fewer" : `Show all ${finished.length}`}</button>` : ""}`, '<button data-clear="completed,cancelled">Clear finished</button>') : ""}`
+      : `<div class="empty-state">${icons.queue}<h2>Your queue is empty</h2><p>Open a movie or series and choose Add to queue.</p><button class="secondary-button" data-view="library">Browse the library</button></div>`}
     </section>`;
 }
 
 // Live updates patch only their own part of the page. A full render() would
 // reset scrolling, open menus, and text being typed.
 function updateQueue() {
-  const count = document.querySelector("#queue-count");
-  if (count) count.textContent = queueCount();
-  const panel = document.querySelector("#queue-panel");
-  if (!panel) return;
-  panel.outerHTML = renderQueue();
+  updateQueueSummary();
+  const page = document.querySelector("#queue-page");
+  if (!page) return;
+  const { queueAction, id, mediaId } = page.contains(document.activeElement) ? document.activeElement.dataset : {};
+  page.outerHTML = renderQueue();
   bindQueueEvents();
+  if (!queueAction) return;
+  const target = id ? `[data-id="${CSS.escape(id)}"]` : mediaId ? `[data-media-id="${CSS.escape(mediaId)}"]` : "[data-all]";
+  document.querySelector(`#queue-page [data-queue-action="${queueAction}"]${target}`)?.focus({ preventScroll: true });
+}
+
+function updateQueueSummary() {
+  const count = (status) => state.queue.filter((job) => job.status === status).length;
+  const running = count("downloading");
+  const speed = queueSpeed();
+  const rate = speed ? `${formatBytes(speed)}/s` : "";
+  setText("#queue-count", queueCount() || "");
+  setText("#queue-summary", [
+    running && `${running} downloading`,
+    rate,
+    count("queued") && `${formatNumber(count("queued"))} waiting`,
+    count("paused") && `${formatNumber(count("paused"))} paused`,
+    count("failed") && `${formatNumber(count("failed"))} failed`
+  ].filter(Boolean).join(" · ") || "Nothing is waiting");
+  const status = document.querySelector("#download-status");
+  if (!status) return;
+  status.hidden = !running;
+  status.innerHTML = running ? `${icons.download}<span><strong>${running} downloading</strong><small>${rate || "Starting…"}</small></span>` : "";
 }
 
 function updateQueueProgress(progress) {
   const job = state.queue.find((candidate) => candidate.id === progress.id);
   if (!job) return;
   Object.assign(job, progress);
+  updateQueueSummary();
   const row = document.querySelector(`[data-job="${job.id}"]`);
   if (!row) return;
-  row.querySelector(".progress span").style.width = `${queueProgress(job)}%`;
+  const bar = row.querySelector(".progress span");
+  if (bar) bar.style.width = `${queueProgress(job)}%`;
   row.querySelector(".queue-stats").innerHTML = queueStats(job);
 }
 
 function updateSourceStatus() {
   const footer = document.querySelector("#sidebar-foot");
   if (footer) footer.innerHTML = renderSidebarFoot();
+  updateQueueSummary();
   const notice = document.querySelector("#source-notice");
   if (notice) notice.innerHTML = renderSourceNotice();
   bindNoticeEvents();
@@ -775,55 +900,31 @@ function bindNoticeEvents() {
 
 function bindQueueEvents() {
   document.querySelectorAll("[data-queue-action]").forEach((button) => button.addEventListener("click", () => runQueueAction(button)));
-  document.querySelector("#clear-finished")?.addEventListener("click", async () => {
-    await fetch("/api/queue/finished", { method: "DELETE" });
+  document.querySelectorAll("[data-expand-queue]").forEach((button) => button.addEventListener("click", () => {
+    const key = button.dataset.expandQueue;
+    if (!state.queueExpanded.delete(key)) state.queueExpanded.add(key);
+    updateQueue();
+  }));
+  document.querySelector("#toggle-finished")?.addEventListener("click", () => {
+    state.showAllFinished = !state.showAllFinished;
+    updateQueue();
   });
+  document.querySelectorAll("[data-clear]").forEach((button) => button.addEventListener("click", async () => {
+    const response = await fetch(`/api/queue/finished?status=${button.dataset.clear}`, { method: "DELETE" });
+    if (!response.ok) toast("Could not clear the list", { error: true });
+  }));
 }
 
 function bindEvents() {
-  document.querySelector('[data-nav="library"]')?.addEventListener("click", () => {
-    state.activeNav = "library";
-    render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  });
-  document.querySelector('[data-nav="monitor"]')?.addEventListener("click", () => {
-    state.activeNav = "monitor";
-    render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  });
   document.querySelector("#search")?.addEventListener("input", (event) => {
     state.search = event.target.value;
-    state.selectedId = null;
-    render();
-    const input = document.querySelector("#search");
-    input.focus();
-    input.setSelectionRange(state.search.length, state.search.length);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadLibrary({ quiet: true }), 250);
   });
-  document.querySelectorAll("[data-type], [data-type-link]").forEach((button) => button.addEventListener("click", async () => {
-    state.selectedType = button.dataset.type || button.dataset.typeLink;
-    if (button.dataset.typeLink) state.activeNav = button.dataset.typeLink;
-    state.genre = "all";
-    state.forceDownload = false;
-    const first = state.library.find((item) => item.type === state.selectedType);
-    state.selectedId = first?.id || null;
-    render();
-    if (first?.type === "series") await loadMediaDetails(first.id);
-  }));
-  document.querySelector("#genre")?.addEventListener("change", (event) => { state.genre = event.target.value; state.selectedId = null; render(); });
-  document.querySelector("#sort")?.addEventListener("change", (event) => { state.sort = event.target.value; render(); });
-  document.querySelectorAll("[data-media]").forEach((button) => button.addEventListener("click", async () => {
-    state.selectedId = button.dataset.media;
-    state.forceDownload = false;
-    render();
-    await loadMediaDetails(button.dataset.media);
-  }));
+  document.querySelector("#genre")?.addEventListener("change", (event) => { state.genre = event.target.value; loadLibrary({ quiet: true }); });
+  document.querySelector("#sort")?.addEventListener("change", (event) => { state.sort = event.target.value; loadLibrary({ quiet: true }); });
   document.querySelector("#refresh")?.addEventListener("click", refreshLibrary);
   bindNoticeEvents();
-  document.querySelectorAll("[data-scroll-queue]").forEach((button) => button.addEventListener("click", () => {
-    state.activeNav = button.dataset.scrollQueue;
-    render();
-    requestAnimationFrame(() => document.querySelector("#queue-panel")?.scrollIntoView({ behavior: "smooth" }));
-  }));
   document.querySelector("#open-settings")?.addEventListener("click", () => {
     settingsDirty = false;
     pendingSettingsTab = null;
@@ -874,43 +975,7 @@ function bindEvents() {
   document.querySelector("#create-user")?.addEventListener("click", createUser);
   document.querySelectorAll("[data-user-role]").forEach((select) => select.addEventListener("change", () => updateUser(select.dataset.userRole)));
   document.querySelectorAll("[data-user-enabled]").forEach((input) => input.addEventListener("change", () => updateUser(input.dataset.userEnabled)));
-  document.querySelectorAll("[data-expand-season]").forEach((button) => button.addEventListener("click", () => {
-    const season = Number(button.dataset.expandSeason);
-    state.expandedSeason = state.expandedSeason === season ? null : season;
-    render();
-  }));
-  document.querySelectorAll("[data-season-check]").forEach((input) => input.addEventListener("change", () => {
-    const media = selectedMedia();
-    const selected = state.selectedEpisodes.get(media.id) || new Set();
-    media.items.filter((episode) => episode.season === Number(input.dataset.seasonCheck)).forEach((episode) => {
-      if (input.checked) selected.add(episode.id);
-      else selected.delete(episode.id);
-    });
-    state.selectedEpisodes.set(media.id, selected);
-    render();
-  }));
-  document.querySelectorAll("[data-episode-id]").forEach((input) => input.addEventListener("change", () => {
-    const media = selectedMedia();
-    const selected = state.selectedEpisodes.get(media.id) || new Set();
-    if (input.checked) selected.add(input.dataset.episodeId);
-    else selected.delete(input.dataset.episodeId);
-    state.selectedEpisodes.set(media.id, selected);
-    render();
-  }));
-  document.querySelector("#toggle-all-episodes")?.addEventListener("click", () => {
-    const media = selectedMedia();
-    const current = state.selectedEpisodes.get(media.id) || new Set();
-    state.selectedEpisodes.set(media.id, current.size === media.items.length ? new Set() : new Set(media.items.map((episode) => episode.id)));
-    render();
-  });
-  document.querySelector("#add-queue")?.addEventListener("click", addSelectedToQueue);
-  document.querySelector("#force-download")?.addEventListener("change", (event) => {
-    state.forceDownload = event.target.checked;
-    render();
-  });
-  document.querySelector("#toggle-monitor")?.addEventListener("click", toggleSelectedMonitoring);
-  document.querySelectorAll("[data-open-match]").forEach((button) => button.addEventListener("click", () => openMatchDialog(button.dataset.openMatch)));
-  document.querySelectorAll("[data-unmatch]").forEach((button) => button.addEventListener("click", () => unmatchMetadata(button.dataset.unmatch)));
+  if (state.activeNav === "monitor") bindMatchButtons(document);
   document.querySelector("#close-match")?.addEventListener("click", closeMatchDialog);
   document.querySelector("#match-backdrop")?.addEventListener("click", (event) => { if (event.target.id === "match-backdrop") closeMatchDialog(); });
   document.querySelector("#match-search-form")?.addEventListener("submit", searchMetadata);
@@ -935,6 +1000,90 @@ function bindEvents() {
   bindQueueEvents();
 }
 
+function bindMatchButtons(root) {
+  root.querySelectorAll("[data-open-match]").forEach((button) => button.addEventListener("click", () => openMatchDialog(button.dataset.openMatch)));
+  root.querySelectorAll("[data-unmatch]").forEach((button) => button.addEventListener("click", () => unmatchMetadata(button.dataset.unmatch)));
+}
+
+function bindInspectorEvents() {
+  bindMatchButtons(document.querySelector("#inspector"));
+  document.querySelector("#close-detail")?.addEventListener("click", closeDetail);
+  document.querySelectorAll("[data-expand-season]").forEach((button) => button.addEventListener("click", () => {
+    const season = Number(button.dataset.expandSeason);
+    state.expandedSeason = state.expandedSeason === season ? null : season;
+    updateInspector();
+  }));
+  document.querySelectorAll("[data-season-check]").forEach((input) => input.addEventListener("change", () => {
+    const media = selectedMedia();
+    const selected = state.selectedEpisodes.get(media.id) || new Set();
+    media.items.filter((episode) => episode.season === Number(input.dataset.seasonCheck)).forEach((episode) => {
+      if (input.checked) selected.add(episode.id);
+      else selected.delete(episode.id);
+    });
+    state.selectedEpisodes.set(media.id, selected);
+    updateInspector();
+  }));
+  document.querySelectorAll("[data-episode-id]").forEach((input) => input.addEventListener("change", () => {
+    const media = selectedMedia();
+    const selected = state.selectedEpisodes.get(media.id) || new Set();
+    if (input.checked) selected.add(input.dataset.episodeId);
+    else selected.delete(input.dataset.episodeId);
+    state.selectedEpisodes.set(media.id, selected);
+    updateInspector();
+  }));
+  document.querySelector("#toggle-all-episodes")?.addEventListener("click", () => {
+    const media = selectedMedia();
+    const current = state.selectedEpisodes.get(media.id) || new Set();
+    state.selectedEpisodes.set(media.id, current.size === media.items.length ? new Set() : new Set(media.items.map((episode) => episode.id)));
+    updateInspector();
+  });
+  document.querySelector("#add-queue")?.addEventListener("click", addSelectedToQueue);
+  document.querySelector("#force-download")?.addEventListener("change", (event) => {
+    state.forceDownload = event.target.checked;
+    updateInspector();
+  });
+  document.querySelector("#toggle-monitor")?.addEventListener("click", toggleSelectedMonitoring);
+}
+
+function closeDetail() {
+  state.detailOpen = false;
+  updateInspector();
+  document.querySelector(".media-card.selected")?.focus({ preventScroll: true });
+}
+
+function selectMedia(id) {
+  const item = state.library.find((candidate) => candidate.id === id);
+  if (!item) return;
+  state.selected = item;
+  state.detailOpen = true;
+  state.forceDownload = false;
+  state.expandedSeason = state.details.get(id)?.seasons[0] || null;
+  document.querySelectorAll(".media-card.selected").forEach((card) => card.classList.remove("selected"));
+  document.querySelector(`[data-media="${CSS.escape(id)}"]`)?.classList.add("selected");
+  updateInspector({ keepScroll: false });
+  loadMediaDetails(id);
+}
+
+// Each view has its own address, so reload, bookmarks, and Back work.
+function applyRoute() {
+  const view = ROUTES[window.location.hash.replace(/^#\/?/, "")] || "library";
+  const type = LIBRARY_VIEWS[view];
+  const typeChanged = type && type !== state.selectedType;
+  state.activeNav = view;
+  state.detailOpen = false;
+  if (typeChanged) {
+    state.selectedType = type;
+    state.genre = "all";
+  }
+  if (type && (typeChanged || !state.library.length)) loadLibrary();
+  else {
+    render();
+    // Other pages still need the title counts and sync status once.
+    if (state.loading) loadLibrary({ quiet: true });
+  }
+  window.scrollTo(0, 0);
+}
+
 async function runQueueAction(button) {
   const { queueAction: action, id, mediaId } = button.dataset;
   const body = { action };
@@ -955,7 +1104,7 @@ async function runQueueAction(button) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body)
   });
-  if (!response.ok) window.alert((await response.json()).error || "Could not change the queue");
+  if (!response.ok) toast((await response.json()).error || "Could not change the queue", { error: true });
 }
 
 function closeSettings() {
@@ -996,41 +1145,94 @@ function requestSettingsTab(tab) {
   document.querySelector("#keep-editing-settings")?.focus();
 }
 
-async function loadLibrary() {
-  state.loading = true;
-  render();
-  try {
-    const response = await fetch("/api/library");
-    const data = await response.json();
-    state.meta = data.meta || {};
-    state.library = data.items || [];
-    if (!state.library.length && state.meta.error) {
-      state.library = demoLibrary;
-      state.usingDemo = true;
-    }
-  } catch (error) {
-    state.meta = { error: error.message };
-    state.library = demoLibrary;
-    state.usingDemo = true;
-  } finally {
-    state.loading = false;
+function libraryParams(offset = 0) {
+  const params = new URLSearchParams({ sort: state.sort, limit: PAGE_SIZE, offset });
+  if (state.selectedType !== "all") params.set("type", state.selectedType);
+  if (state.genre !== "all") params.set("group", state.genre);
+  if (state.search.trim()) params.set("search", state.search.trim());
+  return params;
+}
+
+function applyLibrary(data) {
+  state.meta = data.meta || {};
+  state.library = data.items;
+  state.nextOffset = data.items.length;
+  for (const key of ["total", "counts", "matches", "groups"]) state[key] = data[key];
+  state.loadingMore = false;
+  state.loadMoreFailed = false;
+  const current = data.items.find((item) => item.id === state.selected?.id);
+  if (!current) state.detailOpen = false;
+  state.selected = current || data.items[0] || null;
+}
+
+// A quiet load keeps the current titles on screen until the new ones arrive.
+async function loadLibrary({ quiet = false } = {}) {
+  clearTimeout(searchTimer);
+  const request = ++libraryRequest;
+  if (!quiet) {
+    state.loading = true;
     render();
   }
+  try {
+    const response = await fetch(`/api/library?${libraryParams()}`);
+    const data = await response.json();
+    if (request !== libraryRequest) return;
+    if (!response.ok) throw new Error(data.error || "Could not load the library");
+    applyLibrary(data);
+  } catch (error) {
+    if (request !== libraryRequest) return;
+    state.meta = { ...state.meta, error: error.message };
+  }
+  state.loading = false;
+  updateCounts();
+  updateSourceStatus();
+  updateLibraryView();
+  if (state.selected) loadMediaDetails(state.selected.id);
+}
+
+async function loadMore() {
+  if (state.loading || state.loadingMore) return;
+  const request = libraryRequest;
+  state.loadingMore = true;
+  state.loadMoreFailed = false;
+  updateResults();
+  try {
+    const response = await fetch(`/api/library?${libraryParams(state.nextOffset)}`);
+    const data = await response.json();
+    if (request !== libraryRequest) return;
+    if (!response.ok) throw new Error(data.error || "Could not load more titles");
+    const known = new Set(state.library.map((item) => item.id));
+    const added = data.items.filter((item) => !known.has(item.id));
+    state.library.push(...added);
+    state.nextOffset += data.items.length;
+    state.total = data.items.length ? data.total : state.nextOffset;
+    document.querySelector("#media-grid")?.insertAdjacentHTML("beforeend", added.map(renderCard).join(""));
+  } catch {
+    if (request !== libraryRequest) return;
+    state.loadMoreFailed = true;
+  }
+  state.loadingMore = false;
+  updateResults();
 }
 
 async function refreshLibrary() {
+  const request = ++libraryRequest;
   state.refreshing = true;
   render();
   try {
-    const response = await fetch("/api/library/refresh", { method: "POST" });
+    const response = await fetch(`/api/library/refresh?${libraryParams()}`, { method: "POST" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Refresh failed");
-    state.library = data.items;
-    state.meta = data.meta;
-    state.usingDemo = false;
+    state.details.clear();
+    if (request === libraryRequest) {
+      applyLibrary(data);
+      state.loading = false;
+    }
     await loadMonitored();
+    if (state.selected) loadMediaDetails(state.selected.id);
   } catch (error) {
     state.meta.error = error.message;
+    state.loading = false;
   } finally {
     state.refreshing = false;
     render();
@@ -1038,11 +1240,6 @@ async function refreshLibrary() {
 }
 
 async function addSelectedToQueue() {
-  if (state.usingDemo) {
-    state.meta.error = "Connect a reachable M3U source before starting downloads.";
-    render();
-    return;
-  }
   const media = selectedMedia();
   const episodeIds = media.type === "series" ? [...(state.selectedEpisodes.get(media.id) || new Set())] : [];
   if (state.forceDownload && !window.confirm(
@@ -1055,15 +1252,16 @@ async function addSelectedToQueue() {
   });
   const data = await response.json();
   if (!response.ok) {
-    state.meta.error = data.error || "Could not add item to queue";
-    render();
+    toast(data.error || "Could not add item to queue", { error: true });
     return;
   }
   state.forceDownload = false;
+  updateInspector();
+  toast(`${media.type === "series" ? `${data.items.length} episode${data.items.length === 1 ? "" : "s"} of ${media.title}` : media.title} added to the queue`, { view: "queue", action: "View queue" });
 }
 
 async function loadMediaDetails(mediaId) {
-  if (state.usingDemo || state.details.has(mediaId)) return;
+  if (state.details.has(mediaId)) return;
   const summary = state.library.find((item) => item.id === mediaId);
   if (!summary || summary.type !== "series") return;
   try {
@@ -1073,12 +1271,11 @@ async function loadMediaDetails(mediaId) {
     state.details.set(mediaId, data.item);
     if (!state.selectedEpisodes.has(mediaId)) {
       state.selectedEpisodes.set(mediaId, new Set(data.item.items.map((episode) => episode.id)));
-      state.expandedSeason = data.item.seasons[0] || null;
     }
-    if (state.selectedId === mediaId) render();
+    state.expandedSeason = data.item.seasons[0] || null;
+    if (state.selected?.id === mediaId) updateInspector();
   } catch (error) {
-    state.meta.error = error.message;
-    render();
+    toast(error.message, { error: true });
   }
 }
 
@@ -1086,7 +1283,7 @@ async function loadQueue() {
   const response = await fetch("/api/queue");
   const data = await response.json();
   state.queue = data.items || [];
-  render();
+  updateQueue();
 }
 
 async function loadMonitored() {
@@ -1173,7 +1370,7 @@ async function unmatchMetadata(id) {
   if (!item || !window.confirm(`Remove the metadata match for “${item.sourceTitle}”? Monitoring and auto-download settings will remain unchanged.`)) return;
   const response = await fetch(`/api/monitored/${encodeURIComponent(id)}/unmatch`, { method: "POST" });
   const data = await response.json();
-  if (!response.ok) state.meta.error = data.error || "Could not unmatch metadata";
+  if (!response.ok) toast(data.error || "Could not unmatch metadata", { error: true });
   await loadMonitored();
 }
 
@@ -1193,7 +1390,7 @@ async function toggleSelectedMonitoring() {
     if (!response.ok) throw new Error(data.error || "Could not update monitoring");
     await loadMonitored();
   } catch (error) {
-    state.meta.error = error.message;
+    toast(error.message, { error: true });
   } finally {
     state.monitoringId = null;
     render();
@@ -1208,7 +1405,7 @@ async function updateMonitored(id, changes) {
   });
   const data = await response.json();
   if (!response.ok) {
-    state.meta.error = data.error || "Could not update monitored title";
+    toast(data.error || "Could not update monitored title", { error: true });
     render();
     return;
   }
@@ -1218,7 +1415,7 @@ async function updateMonitored(id, changes) {
 async function refreshMonitored(id) {
   const response = await fetch(`/api/monitored/${encodeURIComponent(id)}/refresh`, { method: "POST" });
   const data = await response.json();
-  if (!response.ok) state.meta.error = data.error || "Could not refresh metadata";
+  if (!response.ok) toast(data.error || "Could not refresh metadata", { error: true });
   await loadMonitored();
 }
 
@@ -1229,7 +1426,7 @@ async function refreshAllMonitored() {
 async function removeMonitored(id) {
   const response = await fetch(`/api/monitored/${encodeURIComponent(id)}`, { method: "DELETE" });
   const data = await response.json();
-  if (!response.ok) state.meta.error = data.error || "Could not stop monitoring";
+  if (!response.ok) toast(data.error || "Could not stop monitoring", { error: true });
   await loadMonitored();
 }
 
@@ -1278,7 +1475,7 @@ async function createUser() {
   });
   const data = await response.json();
   if (!response.ok) {
-    state.meta.error = data.error || "Could not create user";
+    toast(data.error || "Could not create user", { error: true });
     render();
     return;
   }
@@ -1294,7 +1491,7 @@ async function updateUser(userId) {
     body: JSON.stringify({ role, enabled })
   });
   const data = await response.json();
-  if (!response.ok) state.meta.error = data.error || "Could not update user";
+  if (!response.ok) toast(data.error || "Could not update user", { error: true });
   await loadUsers();
 }
 
@@ -1404,11 +1601,11 @@ async function saveSettings(event, options = {}) {
       window.location.assign("/auth/login");
       return;
     }
-    state.library = [];
+    state.selected = null;
     state.details.clear();
     await loadLibrary();
   } catch (error) {
-    state.meta.error = error.message;
+    toast(error.message, { error: true });
   } finally {
     state.savingSettings = false;
     if (saved) {
@@ -1441,7 +1638,7 @@ async function initialize() {
     state.auth.user?.role === "admin" ? loadSettings() : Promise.resolve(),
     state.auth.user?.role === "admin" ? loadUsers() : Promise.resolve()
   ]);
-  await loadLibrary();
+  applyRoute();
   await Promise.all([
     loadQueue(),
     loadStorage(),

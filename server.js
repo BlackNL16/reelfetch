@@ -836,6 +836,55 @@ function visibleLibrary() {
   return settings.adultContentEnabled ? library : library.filter((item) => !item.isAdult);
 }
 
+const searchText = new WeakMap();
+
+function normalizeSearch(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function searchTextFor(item) {
+  if (!searchText.has(item)) searchText.set(item, normalizeSearch(item.title));
+  return searchText.get(item);
+}
+
+function countTypes(items) {
+  const counts = { movie: 0, series: 0 };
+  for (const item of items) counts[item.type] += 1;
+  return counts;
+}
+
+// Filters, sorts, and pages the library. Items arrive sorted by title. Without a
+// limit, every match is returned.
+function queryLibrary(items, params = new URLSearchParams()) {
+  const type = ["movie", "series"].includes(params.get("type")) ? params.get("type") : null;
+  const group = params.get("group") || "";
+  const words = normalizeSearch(params.get("search")).split(" ").filter(Boolean);
+  const inType = type ? items.filter((item) => item.type === type) : items;
+  const matching = items.filter((item) => (!group || item.group === group)
+    && (!words.length || words.every((word) => searchTextFor(item).includes(word))));
+  const matches = type ? matching.filter((item) => item.type === type) : matching.slice();
+  if (params.get("sort") === "year") matches.sort((left, right) => (right.year || 0) - (left.year || 0));
+  const offset = Math.max(0, Math.trunc(Number(params.get("offset"))) || 0);
+  const limit = Math.min(200, Math.max(0, Math.trunc(Number(params.get("limit"))) || 0));
+  return {
+    items: limit ? matches.slice(offset, offset + limit) : matches.slice(offset),
+    total: matches.length,
+    matches: countTypes(matching),
+    counts: countTypes(items),
+    groups: [...new Set(inType.map((item) => item.group))].sort((left, right) => left.localeCompare(right))
+  };
+}
+
+function libraryResponse(params) {
+  const result = queryLibrary(visibleLibrary(), params);
+  return { ...result, items: result.items.map((item) => publicMedia(item)), meta: libraryMeta };
+}
+
 function sanitizeName(value) {
   const cleaned = value
     .normalize("NFKD")
@@ -2176,11 +2225,11 @@ const server = http.createServer(async (request, response) => {
           libraryMeta.error = error.message;
         }
       }
-      return json(response, 200, { items: visibleLibrary().map((item) => publicMedia(item)), meta: libraryMeta });
+      return json(response, 200, libraryResponse(parsed.searchParams));
     }
     if (request.method === "POST" && parsed.pathname === "/api/library/refresh") {
-      const items = await refreshLibrary();
-      return json(response, 200, { items: visibleLibrary().map((item) => publicMedia(item)), meta: libraryMeta });
+      await refreshLibrary();
+      return json(response, 200, libraryResponse(parsed.searchParams));
     }
     if (request.method === "GET" && parsed.pathname.startsWith("/api/library/")) {
       const id = decodeURIComponent(parsed.pathname.slice("/api/library/".length));
@@ -2194,7 +2243,9 @@ const server = http.createServer(async (request, response) => {
       return json(response, 200, { items: queueSnapshot() });
     }
     if (request.method === "DELETE" && parsed.pathname === "/api/queue/finished") {
-      removeQueueJobs(queue.filter((job) => !ACTIVE_JOB_STATUSES.has(job.status)));
+      const statuses = (parsed.searchParams.get("status") || "").split(",").filter(Boolean);
+      removeQueueJobs(queue.filter((job) => !ACTIVE_JOB_STATUSES.has(job.status)
+        && (!statuses.length || statuses.includes(job.status))));
       sendQueue();
       return json(response, 200, { ok: true });
     }
@@ -2323,6 +2374,7 @@ if (require.main === module) {
 
 module.exports = {
   parseM3U,
+  queryLibrary,
   relinkMonitoredMovies,
   classifyEntry,
   episodeInfo,

@@ -121,8 +121,8 @@ re-downloads. Sonarr or Radarr can therefore import and move a file out of
 `/downloads` without ReelFetch considering it missing again.
 
 Finished queue entries are automatically removed after 24 hours by default;
-the retention is configurable in **Settings**, and **Clear finished** removes
-them immediately. The hidden deduplication history is capped at 50,000 records
+the retention is configurable in **Settings**, and **Clear finished** and
+**Clear failed** on the **Queue** page remove them immediately. The hidden deduplication history is capped at 50,000 records
 so it cannot grow without bound while still remembering files moved by Servarr.
 
 Queue state is stored in SQLite. Queued and paused jobs survive restarts, and

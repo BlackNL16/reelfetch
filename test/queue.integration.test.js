@@ -179,6 +179,11 @@ test("retries a dropped download and removes the partial file on cancel", async 
   assert.ok(offsets(app)[1] > 0);
   assert.ok(fs.readFileSync(app.file("Movie One (2026).ts")).equals(app.source.body));
 
+  await app.api("DELETE", "/api/queue/finished?status=failed");
+  assert.equal((await app.queue()).length, 1);
+  await app.api("DELETE", "/api/queue/finished?status=completed,cancelled");
+  assert.equal((await app.queue()).length, 0);
+
   const [second] = await app.add("Movie Two (2026)");
   await app.until(second.id, (item) => item.downloadedBytes > 0);
   await app.action({ action: "pause", ids: [second.id] });
