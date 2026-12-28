@@ -978,6 +978,7 @@ function updateQueue() {
 
 function updateQueueSummary() {
   const count = (status) => state.queue.filter((job) => job.status === status).length;
+  const importing = state.queue.filter((job) => job.importStatus === "pending").length;
   const running = count("downloading");
   const speed = queueSpeed();
   const rate = speed ? `${formatBytes(speed)}/s` : "";
@@ -987,7 +988,8 @@ function updateQueueSummary() {
     rate,
     count("queued") && `${formatNumber(count("queued"))} waiting`,
     count("paused") && `${formatNumber(count("paused"))} paused`,
-    count("failed") && `${formatNumber(count("failed"))} failed`
+    count("failed") && `${formatNumber(count("failed"))} failed`,
+    importing && `${formatNumber(importing)} to import`
   ].filter(Boolean).join(" · ") || "Nothing is waiting");
   const status = document.querySelector("#download-status");
   if (!status) return;
@@ -1247,6 +1249,7 @@ function importText(job) {
     pending: `Handing over to ${service}…`,
     waiting: `Waiting for ${service}: ${job.importMessage}. Trying again within 15 minutes`,
     imported: `Imported by ${service}`,
+    present: `${service} already has it`,
     rejected: `${service} refused it: ${job.importMessage}`,
     skipped: `Not imported: ${job.importMessage}`,
     failed: `Import failed: ${job.importMessage}`

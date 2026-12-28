@@ -35,13 +35,15 @@ test("translates paths for Sonarr and Radarr", () => {
 // Follows the behaviour of ManualImportController and ManualImportService.
 function fakeSonarr(library) {
   const files = new Map();
-  const state = { offline: false, imports: [], rejections: [], root: null };
+  const state = { requests: 0, offline: false, imports: [], rejections: [], root: null };
+  state.take = (id) => files.set(id, files.size + 1);
   const local = (remote) => remote.replace("/tv-in", state.root);
   const episode = (number) => ({
     id: 100 + number, seasonNumber: 1, episodeNumber: number, hasFile: files.has(100 + number), episodeFileId: files.get(100 + number) || 0
   });
   const server = http.createServer(async (request, response) => {
     if (state.offline) return request.socket.destroy();
+    state.requests += 1;
     const url = new URL(request.url, "http://localhost");
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -57,22 +59,25 @@ function fakeSonarr(library) {
       return reply({ files: fs.existsSync(folder) ? fs.readdirSync(folder).map((name) => ({ name })) : [] });
     }
     if (url.pathname === "/api/v3/series") return reply([{ id: 7, title: "Show", year: 2020, tvdbId: 55 }]);
-    if (url.pathname === "/api/v3/episode") return reply([1, 2].map(episode));
+    if (url.pathname === "/api/v3/episode") return reply([1, 2, 3, 4, 5].map(episode));
     if (url.pathname === "/api/v3/manualimport" && request.method === "GET") {
-      const file = url.searchParams.get("folder");
-      return reply(file.startsWith("/tv-in/") && fs.existsSync(local(file))
-        ? [{ id: 1, path: file, quality: { quality: { id: 9 } }, languages: [{ id: 1 }], rejections: [{ reason: "Unknown Series" }] }]
-        : []);
+      const target = url.searchParams.get("folder");
+      if (!target.startsWith("/tv-in/") || !fs.existsSync(local(target))) return reply([]);
+      const found = fs.statSync(local(target)).isDirectory()
+        ? fs.readdirSync(local(target)).filter((name) => !name.includes("E04")).map((name) => `${target}/${name}`)
+        : [target];
+      return reply(found.map((file) => ({ id: 1, path: file, quality: { quality: { id: 9 } }, languages: [{ id: 1 }], rejections: [{ reason: "Unknown Series" }] })));
     }
     if (url.pathname === "/api/v3/manualimport") {
       assert.deepEqual([body[0].seriesId, body[0].seasonNumber], [7, 1]);
-      return reply([{ ...body[0], rejections: state.rejections.map((reason) => ({ reason })) }]);
+      return reply(body.map((item) => ({ ...item, rejections: state.rejections.map((reason) => ({ reason })) })));
     }
     if (url.pathname === "/api/v3/command" && request.method === "POST") {
-      const [file] = body.files;
       state.imports.push(body);
-      fs.renameSync(local(file.path), path.join(library, `${file.episodeIds[0]}.ts`));
-      files.set(file.episodeIds[0], files.size + 1);
+      for (const file of body.files) {
+        fs.renameSync(local(file.path), path.join(library, `${file.episodeIds[0]}.ts`));
+        files.set(file.episodeIds[0], files.size + 1);
+      }
       return reply({ id: 3, status: "queued" });
     }
     if (url.pathname === "/api/v3/command/3") return reply({ id: 3, status: "completed" });
@@ -92,7 +97,7 @@ test("hands finished episodes to Sonarr and reports the outcome", async (context
     if (request.url !== "/playlist.m3u") return response.end(Buffer.alloc(1000, 5));
     const base = `http://127.0.0.1:${source.address().port}`;
     const line = (title, id) => `#EXTINF:-1 group-title="Series",${title}\n${base}/series/${id}.ts`;
-    response.end(["#EXTM3U", line("Show S01E01", 1), line("Show S01E02", 2), line("Show S01E09", 9), line("Other Show S01E01", 4)].join("\n"));
+    response.end(["#EXTM3U", line("Show S01E01", 1), ...[2, 3, 4, 5].map((id) => line(`Show S01E0${id}`, id)), line("Show S01E09", 9), line("Other Show S01E01", 4)].join("\n"));
   });
   for (const server of [sonarr.server, source]) await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   let child;
@@ -185,4 +190,21 @@ test("hands finished episodes to Sonarr and reports the outcome", async (context
   await launch();
   await until(second, "imported");
   assert.ok(fs.existsSync(path.join(library, "102.ts")));
+
+  // A season is one command, and files that Sonarr already took are recognised.
+  await api("PUT", "/api/settings", { sonarrImport: false });
+  const ids = [];
+  for (const number of [3, 4, 5]) ids.push(await add(details.id, number));
+  for (const id of ids) await until(id, undefined);
+  fs.renameSync(path.join(series, "Show", "Season 01", "S01E05 - Show S01E05.ts"), path.join(library, "105.ts"));
+  sonarr.state.take(105);
+  sonarr.state.requests = 0;
+  const commands = sonarr.state.imports.length;
+  await api("POST", "/api/queue/actions", { action: "import", all: true });
+  await until(ids[0], "imported");
+  await until(ids[1], "imported");
+  await until(ids[2], "present");
+  assert.equal(sonarr.state.imports.length, commands + 1);
+  assert.deepEqual(sonarr.state.imports.at(-1).files.map((file) => file.episodeIds[0]), [103, 104]);
+  assert.ok(sonarr.state.requests <= 9, `${sonarr.state.requests} requests`);
 });

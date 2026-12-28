@@ -121,7 +121,8 @@ Turn on **Import automatically** for Sonarr or Radarr under **Settings →
 Integrations** to hand over each download as soon as it completes. ReelFetch
 tells them which episode or movie the file is, and they move and rename it by
 their own rules. The **Queue** page shows whether a file was imported, or why it
-was refused. Administrators can also import finished downloads by hand there,
+was refused. Finished episodes of the same season are imported together.
+Administrators can also import finished downloads by hand there,
 with the setting on or off.
 
 The title must already exist in Sonarr or Radarr. ReelFetch matches it by the ID

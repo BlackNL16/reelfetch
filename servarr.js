@@ -47,82 +47,116 @@ function remotePath(relative, localRoot, remoteRoot, path) {
   return [remoteRoot.replace(/[\\/]+$/, ""), ...relative.split(path.sep)].join(separator);
 }
 
-async function waitForCommand(request, id, pollInterval) {
-  const deadline = Date.now() + COMMAND_TIMEOUT;
-  while (Date.now() < deadline) {
-    const command = await request(`/api/v3/command/${id}`);
-    if (["completed", "failed", "aborted", "cancelled", "orphaned"].includes(command.status)) return command;
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
-  }
-  return { status: "timeout" };
-}
-
-// Resolves to { status: "imported" | "rejected" | "skipped" | "failed", message }.
-// Connection problems are thrown, so the caller can try again later.
-async function importDownload({ type, file, title, year, season, episode, providerId, entries, request, pollInterval = 1000 }) {
+// Imports files that belong to one movie, or to one season of one series, with a
+// single command. Every file gets one report(file, status, message):
+//   imported, present (already in the library), rejected, skipped, or failed.
+// Connection problems are thrown. Files without a report can be tried again.
+async function importFiles({ type, title, year, providerId, season, files, entries, request, report, pollInterval = 250 }) {
   const service = serviceName(type);
+  const reportAll = (status, message) => files.forEach((file) => report(file, status, message));
   const entry = findEntry(type, entries, { title, year, providerId });
   if (!entry) {
-    return {
-      status: "skipped",
-      message: type === "movie" && !year && !providerId
-        ? "The title has no release year. Match it under Monitored first"
-        : `No clear match in ${service}. Add it there, or match it under Monitored`
-    };
+    return reportAll("skipped", type === "movie" && !year && !providerId
+      ? "The title has no release year. Match it under Monitored first"
+      : `No clear match in ${service}. Add it there, or match it under Monitored`);
   }
 
-  let target = { movieId: entry.id };
-  let currentFile = async () => {
-    const movie = await request(`/api/v3/movie/${entry.id}`);
-    return movie.hasFile ? movie.movieFileId || movie.movieFile?.id || true : 0;
-  };
-  if (type === "series") {
-    const findEpisode = async () => (await request(`/api/v3/episode?seriesId=${entry.id}&seasonNumber=${Number(season)}`))
-      .find((item) => Number(item.episodeNumber) === Number(episode));
-    const match = await findEpisode();
-    if (!match) return { status: "skipped", message: "Sonarr does not know this episode" };
-    target = { seriesId: entry.id, seasonNumber: Number(season), episodeIds: [match.id] };
-    currentFile = async () => {
-      const found = await findEpisode();
-      return found?.hasFile ? found.episodeFileId || true : 0;
-    };
-  }
-
-  const [found] = await request(`/api/v3/manualimport?folder=${encodeURIComponent(file)}&filterExistingFiles=false`);
-  if (!found) return { status: "failed", message: `${service} cannot find ${file}. Check the folder under Settings, Integrations` };
-  const details = {
-    path: found.path,
-    quality: found.quality,
-    languages: found.languages || [],
-    releaseGroup: found.releaseGroup || "",
-    indexerFlags: found.indexerFlags || 0,
-    ...(found.releaseType ? { releaseType: found.releaseType } : {}),
-    ...target
-  };
-  // Ask again with the known episode or movie to get the final verdict.
-  const [checked] = await request("/api/v3/manualimport", { method: "POST", body: [{ id: found.id, ...details }] });
-  const rejections = (checked?.rejections || []).map((item) => item.reason).filter(Boolean);
-  if (rejections.length) return { status: "rejected", message: rejections.join(". ") };
-
-  const before = await currentFile();
-  const { seasonNumber, ...importFile } = details;
-  const command = await request("/api/v3/command", {
-    method: "POST",
-    body: {
-      name: "ManualImport",
-      importMode: "move",
-      files: [{ ...importFile, quality: checked?.quality || details.quality, languages: checked?.languages || details.languages }]
+  // Maps each episode number, or the movie, to its ID and the file it has now.
+  const readLibrary = async () => {
+    if (type === "movie") {
+      const movie = await request(`/api/v3/movie/${entry.id}`);
+      return new Map([[null, { id: movie.id, fileId: movie.hasFile ? movie.movieFileId || movie.movieFile?.id || true : 0 }]]);
     }
-  });
-  const result = await waitForCommand(request, command.id, pollInterval);
-  const after = await currentFile();
-  if (after && after !== before) return { status: "imported", message: entry.title };
-  return {
-    status: "failed",
-    message: result.status === "timeout"
-      ? `${service} is still working on it. Check its activity page`
-      : `${service} could not import the file. ${result.exception ? "Its log has the details" : `Check that ${service} may move files out of the download folder`}`
+    const episodes = await request(`/api/v3/episode?seriesId=${entry.id}&seasonNumber=${Number(season)}`);
+    return new Map(episodes.map((item) => [Number(item.episodeNumber), { id: item.id, fileId: item.hasFile ? item.episodeFileId || true : 0 }]));
   };
+  const keyOf = (file) => type === "movie" ? null : Number(file.episode);
+  const before = await readLibrary();
+  const candidates = [];
+  for (const file of files) {
+    const known = before.get(keyOf(file));
+    if (!known) report(file, "skipped", "Sonarr does not know this episode");
+    else if (!file.missing) candidates.push(file);
+    else if (known.fileId) report(file, "present", null);
+    else report(file, "skipped", `The file is no longer in the download folder, and ${service} does not have it`);
+  }
+  if (!candidates.length) return;
+
+  // One scan of the season folder is much faster than a scan for every file.
+  const scanPath = async (target) => (await request(`/api/v3/manualimport?folder=${encodeURIComponent(target)}&filterExistingFiles=false`))
+    .map((item) => [item.path, item]);
+  const scanned = new Map(await scanPath(candidates.length > 1 ? candidates[0].path.replace(/[\\/][^\\/]*$/, "") : candidates[0].path));
+  // A folder scan can leave files out, so look those up by themselves.
+  if (candidates.length > 1 && scanned.size) {
+    for (const file of candidates.filter((item) => !scanned.has(item.path))) {
+      for (const [target, item] of await scanPath(file.path)) scanned.set(target, item);
+    }
+  }
+  const found = candidates.filter((file) => {
+    if (scanned.has(file.path)) return true;
+    report(file, "failed", `${service} cannot find ${file.path}. Check the folder under Settings, Integrations`);
+    return false;
+  });
+  if (!found.length) return;
+
+  // Ask again with the known episodes or movie to get the final verdict.
+  const checks = found.map((file, index) => {
+    const item = scanned.get(file.path);
+    const { id } = before.get(keyOf(file));
+    return {
+      id: index + 1,
+      path: file.path,
+      quality: item.quality,
+      languages: item.languages || [],
+      releaseGroup: item.releaseGroup || "",
+      indexerFlags: item.indexerFlags || 0,
+      ...(item.releaseType ? { releaseType: item.releaseType } : {}),
+      ...(type === "movie" ? { movieId: id } : { seriesId: entry.id, seasonNumber: Number(season), episodeIds: [id] })
+    };
+  });
+  const verdicts = new Map((await request("/api/v3/manualimport", { method: "POST", body: checks })).map((item) => [item.path, item]));
+  let waiting = [];
+  const accepted = [];
+  found.forEach((file, index) => {
+    const verdict = verdicts.get(file.path);
+    const reasons = (verdict?.rejections || []).map((item) => item.reason).filter(Boolean);
+    if (reasons.length) return report(file, "rejected", reasons.join(". "));
+    const { id, seasonNumber, ...details } = checks[index];
+    accepted.push({ ...details, quality: verdict?.quality || details.quality, languages: verdict?.languages || details.languages });
+    waiting.push(file);
+  });
+  if (!accepted.length) return;
+
+  const command = await request("/api/v3/command", { method: "POST", body: { name: "ManualImport", importMode: "move", files: accepted } });
+  const reportImported = async () => {
+    const now = await readLibrary();
+    waiting = waiting.filter((file) => {
+      const fileId = now.get(keyOf(file))?.fileId;
+      if (!fileId || fileId === before.get(keyOf(file)).fileId) return true;
+      report(file, "imported", null);
+      return false;
+    });
+  };
+  const deadline = Date.now() + COMMAND_TIMEOUT;
+  let pause = pollInterval;
+  let status = "timeout";
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    pause = Math.min(2000, pause * 1.5);
+    const current = await request(`/api/v3/command/${command.id}`);
+    if (["completed", "failed", "aborted", "cancelled", "orphaned"].includes(current.status)) {
+      status = current.status;
+      break;
+    }
+    // Large files on another disk take a while, so show each one as it lands.
+    if (waiting.length > 1 && pause >= 2000) await reportImported();
+  }
+  await reportImported();
+  for (const file of waiting) {
+    report(file, "failed", status === "timeout"
+      ? `${service} is still working on it. Check its activity page`
+      : `${service} could not import the file. Check its log, and that it may move files out of the download folder`);
+  }
 }
 
-module.exports = { findEntry, importDownload, remotePath, serviceName };
+module.exports = { findEntry, importFiles, remotePath, serviceName };

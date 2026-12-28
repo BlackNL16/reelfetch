@@ -14,7 +14,7 @@ const {
   verify: verifySignature
 } = require("node:crypto");
 const { SqliteStore } = require("./storage");
-const { importDownload, remotePath, serviceName } = require("./servarr");
+const { importFiles, remotePath, serviceName } = require("./servarr");
 
 loadEnv(path.join(__dirname, ".env"));
 
@@ -1796,7 +1796,7 @@ function canImport(job) {
   return job.status === "completed"
     && Boolean(job.destination)
     && servarrConfigured(job.type)
-    && !["pending", "waiting", "imported"].includes(job.importStatus);
+    && !["pending", "waiting", "imported", "present"].includes(job.importStatus);
 }
 
 function setImportStatus(job, status, message = null) {
@@ -1805,52 +1805,89 @@ function setImportStatus(job, status, message = null) {
   if (queue.includes(job)) persistQueueJob(job);
 }
 
-const importsRunning = new Set();
-let importChain = Promise.resolve();
+const MAX_IMPORT_BATCH = 30;
+let importWorker = null;
 
-// Imports run one at a time, so Sonarr and Radarr are not flooded.
 function scheduleImport(job) {
-  if (importsRunning.has(job.id)) return;
-  importsRunning.add(job.id);
   setImportStatus(job, "pending");
-  importChain = importChain
-    .then(() => runImport(job))
-    .catch((error) => console.error("Could not record an import result:", error))
-    .finally(() => importsRunning.delete(job.id));
+  startImports();
 }
 
-async function runImport(job) {
-  if (shuttingDown) return;
-  const root = downloadRootForType(job.type);
-  const file = path.resolve(root, job.destination);
-  let result;
+// One batch runs at a time. Downloads that finish meanwhile form the next one.
+function startImports() {
+  if (importWorker) return;
+  importWorker = runImports().then(() => {
+    importWorker = null;
+    if (!shuttingDown && nextImportBatch().length) startImports();
+  }, (error) => {
+    importWorker = null;
+    console.error("Could not record an import result:", error);
+  });
+}
+
+// Episodes of one season go together, because they share a folder.
+function nextImportBatch() {
+  const pending = queue.filter((job) => job.status === "completed" && job.importStatus === "pending");
+  const [first] = pending;
+  if (!first || first.type === "movie") return first ? [first] : [];
+  const destinations = new Set();
+  return pending.filter((job) => {
+    if (job.mediaId !== first.mediaId || job.item.season !== first.item.season) return false;
+    if (path.dirname(job.destination) !== path.dirname(first.destination) || destinations.has(job.destination)) return false;
+    destinations.add(job.destination);
+    return true;
+  }).slice(0, MAX_IMPORT_BATCH);
+}
+
+async function runImports() {
+  // Let the caller mark everything it wants to import first.
+  await new Promise((resolve) => setImmediate(resolve));
+  let jobs = nextImportBatch();
+  while (jobs.length && !shuttingDown) {
+    await runImportBatch(jobs);
+    jobs = nextImportBatch();
+  }
+}
+
+async function runImportBatch(jobs) {
+  const [{ type, mediaId, parentTitle, item }] = jobs;
+  const root = downloadRootForType(type);
+  const open = new Set(jobs);
+  let sendTimer = null;
+  const report = ({ job }, status, message) => {
+    if (shuttingDown) return;
+    open.delete(job);
+    setImportStatus(job, status, message);
+    sendTimer ??= setImmediate(() => {
+      sendTimer = null;
+      sendQueue();
+    });
+  };
   try {
-    if (!servarrConfigured(job.type)) {
-      result = { status: null };
-    } else if (!await fsp.access(file).then(() => true, () => false)) {
-      result = { status: "skipped", message: "The file is no longer in the download folder" };
-    } else {
-      await shareWithServarr(root, file);
-      const pinned = monitored.find((item) => item.mediaId === job.mediaId)?.metadata;
-      result = await importDownload({
-        type: job.type,
-        file: remotePath(path.relative(root, file), root, servarrConnection(job.type).path, path),
-        title: job.parentTitle,
-        year: extractYear(job.parentTitle),
-        season: job.item.season,
-        episode: job.item.episode,
-        providerId: job.type === "series" ? pinned?.tvdbId : pinned?.tmdbId,
-        entries: await servarrLibrary(job.type),
-        request: (pathname, options) => servarrRequest(job.type, pathname, { timeout: 2 * 60 * 1000, ...options })
-      });
-    }
+    if (!servarrConfigured(type)) throw new Error(`${serviceName(type)} is not configured in Settings`);
+    const remoteRoot = servarrConnection(type).path;
+    const files = await Promise.all(jobs.map(async (job) => {
+      const file = path.resolve(root, job.destination);
+      const missing = !await fsp.access(file).then(() => true, () => false);
+      if (!missing) await shareWithServarr(root, file);
+      return { job, missing, episode: job.item.episode, path: remotePath(path.relative(root, file), root, remoteRoot, path) };
+    }));
+    const pinned = monitored.find((entry) => entry.mediaId === mediaId)?.metadata;
+    await importFiles({
+      type,
+      title: parentTitle,
+      year: extractYear(parentTitle),
+      providerId: type === "series" ? pinned?.tvdbId : pinned?.tmdbId,
+      season: item.season,
+      files,
+      entries: await servarrLibrary(type),
+      request: (pathname, options) => servarrRequest(type, pathname, { timeout: 5 * 60 * 1000, ...options }),
+      report
+    });
   } catch (error) {
     // Tried again by retryImports(), for example after Sonarr restarts.
-    result = { status: "waiting", message: error.message };
+    for (const job of [...open]) report({ job }, "waiting", error.message);
   }
-  if (shuttingDown) return;
-  setImportStatus(job, result.status, result.message);
-  sendQueue();
 }
 
 // Sonarr and Radarr usually run as another user, who must be able to move the file.
