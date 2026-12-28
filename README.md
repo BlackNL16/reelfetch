@@ -120,6 +120,9 @@ permanent file presence in the download folder, prevents automatic
 re-downloads. Sonarr or Radarr can therefore import and move a file out of
 `/downloads` without ReelFetch considering it missing again.
 
+The library marks titles and episodes from this history as downloaded, and can
+hide titles that are fully downloaded.
+
 Finished queue entries are automatically removed after 24 hours by default;
 the retention is configurable in **Settings**, and **Clear finished** and
 **Clear failed** on the **Queue** page remove them immediately. The hidden deduplication history is capped at 50,000 records

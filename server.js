@@ -57,6 +57,9 @@ let settings = {
 let users = [];
 let monitored = [];
 let downloadHistory = [];
+// Lookups by history key, and the titles that have at least one download.
+let historyByKey = new Map();
+let downloadedTitles = new Set();
 let libraryMeta = { refreshedAt: null, error: null, sourceConfigured: Boolean(settings.playlistUrl) };
 const queue = [];
 const clients = new Set();
@@ -442,6 +445,7 @@ async function loadDownloadHistory() {
   try {
     const saved = store.loadDownloadHistory();
     downloadHistory = Array.isArray(saved) ? saved.filter((item) => item && item.key && item.completedAt) : [];
+    indexDownloadHistory();
   } catch (error) {
     console.error("Could not load download history:", error);
   }
@@ -881,7 +885,10 @@ function queryLibrary(items, params = new URLSearchParams()) {
 }
 
 function libraryResponse(params) {
-  const result = queryLibrary(visibleLibrary(), params);
+  const items = params.get("hide") === "downloaded"
+    ? visibleLibrary().filter((item) => downloadedCountFor(item) < item.items.length)
+    : visibleLibrary();
+  const result = { ...queryLibrary(items, params), counts: countTypes(visibleLibrary()) };
   return { ...result, items: result.items.map((item) => publicMedia(item)), meta: libraryMeta };
 }
 
@@ -1122,7 +1129,7 @@ function availabilityFor(monitoredItem) {
     expectedCount: monitoredItem.metadata?.expectedCount || 0,
     missingCount: monitoredItem.metadata?.expectedCount || 0
   };
-  const downloadedCount = media.items.filter((item) => historyEntryFor(media, item)).length;
+  const downloadedCount = downloadedCountFor(media);
   if (media.type === "movie") return { availableCount: 1, downloadedCount, expectedCount: 1, missingCount: 0 };
   const available = new Set(media.items.map((episode) => `${episode.season}:${episode.episode}`));
   const expectedEpisodes = (monitoredItem.metadata?.episodes || []).filter((episode) => episode.seasonNumber > 0);
@@ -1247,8 +1254,30 @@ function targetFor(job) {
   return path.join(downloadRootForType("series"), sanitizeName(job.parentTitle), `Season ${season}`, filename);
 }
 
+function historyTitle(value) {
+  // Titles without Latin letters or digits would otherwise all share an empty key.
+  return normalizeMetadataTitle(value) || normalizeSearch(value).replace(/ /g, "");
+}
+
+function titleOfHistoryKey(key) {
+  return key.slice(0, key.lastIndexOf("|"));
+}
+
+function indexDownloadHistory() {
+  historyByKey = new Map(downloadHistory.map((entry) => [entry.key, entry]));
+  downloadedTitles = new Set(downloadHistory.map((entry) => titleOfHistoryKey(entry.key)));
+}
+
+const mediaTitleKeys = new WeakMap();
+
+function downloadedCountFor(media) {
+  if (!mediaTitleKeys.has(media)) mediaTitleKeys.set(media, titleOfHistoryKey(downloadKey(media, media.items[0])));
+  if (!downloadedTitles.has(mediaTitleKeys.get(media))) return 0;
+  return media.items.filter((item) => historyByKey.has(downloadKey(media, item))).length;
+}
+
 function downloadKey(media, item) {
-  const title = normalizeMetadataTitle(media.title || item.title);
+  const title = historyTitle(media.title || item.title);
   if (media.type === "series") {
     return `series|${title}|s${Number(item.season) || 0}e${Number(item.episode) || 0}`;
   }
@@ -1256,13 +1285,12 @@ function downloadKey(media, item) {
 }
 
 function historyEntryFor(media, item) {
-  const key = downloadKey(media, item);
-  return downloadHistory.find((entry) => entry.key === key) || null;
+  return historyByKey.get(downloadKey(media, item)) || null;
 }
 
 async function recordCompletedDownload(media, item, details = {}) {
   const key = downloadKey(media, item);
-  const existing = downloadHistory.find((entry) => entry.key === key);
+  const existing = historyByKey.get(key);
   const record = {
     key,
     mediaId: media.id,
@@ -1278,10 +1306,15 @@ async function recordCompletedDownload(media, item, details = {}) {
     source: details.source || "reelfetch"
   };
   if (existing) Object.assign(existing, record);
-  else downloadHistory.push(record);
+  else {
+    downloadHistory.push(record);
+    historyByKey.set(key, record);
+    downloadedTitles.add(titleOfHistoryKey(key));
+  }
   if (downloadHistory.length > MAX_DOWNLOAD_HISTORY) {
     downloadHistory.sort((left, right) => new Date(left.completedAt) - new Date(right.completedAt));
     downloadHistory = downloadHistory.slice(-MAX_DOWNLOAD_HISTORY);
+    indexDownloadHistory();
   }
   store.upsertDownloadHistory(record);
   store.pruneDownloadHistory(MAX_DOWNLOAD_HISTORY);
@@ -1290,7 +1323,7 @@ async function recordCompletedDownload(media, item, details = {}) {
 
 function publicJob(job) {
   const { item, resume, ...rest } = job;
-  return { ...rest, mediaTitle: item.title, season: item.season, episode: item.episode };
+  return { ...rest, itemId: item.id, mediaTitle: item.title, season: item.season, episode: item.episode };
 }
 
 function queueSnapshot() {
@@ -1323,11 +1356,15 @@ function publicMedia(item, includeItems = false) {
     year: item.year,
     seasons: item.seasons || [],
     episodeCount: item.episodeCount || null,
+    downloadedCount: downloadedCountFor(item),
     monitored: Boolean(monitoredItem?.enabled),
     metadataState: monitoredItem?.metadataState || null
   };
   // Stream URLs can contain provider credentials, so they stay on the server.
-  if (includeItems) summary.items = item.items.map(({ url, ...rest }) => rest);
+  if (includeItems) summary.items = item.items.map(({ url, ...rest }) => ({
+    ...rest,
+    downloaded: Boolean(historyEntryFor(item, rest))
+  }));
   return summary;
 }
 

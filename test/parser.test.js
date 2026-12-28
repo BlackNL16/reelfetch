@@ -192,6 +192,8 @@ test("creates stable download history keys independent of source URLs", () => {
     downloadKey({ id: "movie", type: "movie", title: "Example Movie (2024)", year: 2024 }, { title: "Example Movie" }),
     "movie|examplemovie|2024"
   );
+  const movie = (title) => downloadKey({ type: "movie", title, year: 2024 }, { title });
+  assert.notEqual(movie("Сталкер (2024)"), movie("Солярис (2024)"));
 });
 
 test("requires an explicit override for completed or existing downloads", () => {

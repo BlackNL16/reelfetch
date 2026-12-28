@@ -36,6 +36,7 @@ const state = {
   search: "",
   genre: "all",
   sort: "title",
+  hideDownloaded: false,
   queue: [],
   details: new Map(),
   loading: true,
@@ -114,6 +115,106 @@ function posterStyle(item) {
   return `--poster-a:hsl(${hue} 30% 22%);--poster-b:hsl(${(hue + 36) % 360} 38% 42%)`;
 }
 
+
+// "queued", "downloading", "paused", "downloaded", or "" for one file.
+function fileStatus(mediaId, file) {
+  const job = state.queue.find((item) => item.mediaId === mediaId && item.itemId === file.id && isActiveJob(item));
+  return job ? job.status : file.downloaded ? "downloaded" : "";
+}
+
+function activeJobsByMedia() {
+  const active = new Map();
+  for (const job of state.queue) {
+    if (isActiveJob(job)) active.set(job.mediaId, [...(active.get(job.mediaId) || []), job]);
+  }
+  return active;
+}
+
+const STATUS_LABELS = { queued: "Queued", downloading: "Downloading", paused: "Paused", downloaded: "Downloaded" };
+
+function titleBadge(item, jobs = []) {
+  const files = item.type === "series" ? item.episodeCount : 1;
+  const downloaded = Math.min(files, item.downloadedCount || 0);
+  if (jobs.length) {
+    const status = ["downloading", "queued", "paused"].find((name) => jobs.some((job) => job.status === name));
+    if (item.type !== "series") return [status, STATUS_LABELS[status]];
+    return [status, status === "downloading" ? `↓ ${downloaded} of ${files}` : `${STATUS_LABELS[status]} · ${downloaded}/${files}`];
+  }
+  if (downloaded === files) return ["downloaded", "Downloaded"];
+  return downloaded ? ["partial", `${downloaded} of ${files}`] : null;
+}
+
+function renderBadge(item, jobs) {
+  const badge = titleBadge(item, jobs);
+  return badge ? `<span class="status-badge is-${badge[0]}" title="${STATUS_LABELS[badge[0]] || "Partly downloaded"}">${badge[1]}</span>` : "";
+}
+
+// A finished download changes the library too, without loading it again.
+function recordFinishedJobs(previous) {
+  const before = new Map(previous.map((job) => [job.id, job.status]));
+  for (const job of state.queue) {
+    if (job.status !== "completed" || !before.has(job.id) || before.get(job.id) === "completed") continue;
+    const details = state.details.get(job.mediaId);
+    const file = details?.items.find((item) => item.id === job.itemId);
+    if (file?.downloaded || (!file && job.force)) continue;
+    if (file) file.downloaded = true;
+    const item = state.library.find((candidate) => candidate.id === job.mediaId);
+    for (const entry of new Set([details, item, state.selected?.id === job.mediaId ? state.selected : null])) {
+      if (entry) entry.downloadedCount = Math.min(entry.episodeCount || 1, (entry.downloadedCount || 0) + 1);
+    }
+  }
+}
+
+function updateDownloadStatus() {
+  if (!(state.activeNav in LIBRARY_VIEWS)) return;
+  const active = activeJobsByMedia();
+  const items = new Map(state.library.map((item) => [item.id, item]));
+  document.querySelectorAll("[data-badge]").forEach((slot) => {
+    const item = items.get(slot.dataset.badge);
+    const html = item ? renderBadge(item, active.get(item.id)) : "";
+    if (slot.innerHTML !== html) slot.innerHTML = html;
+  });
+  const media = selectedMedia();
+  if (!media) return;
+  if (media.type === "movie") {
+    const button = document.querySelector("#add-queue");
+    if (button && button.dataset.status !== movieStatus(media)) updateInspector();
+    return;
+  }
+  const files = new Map((media.items || []).map((item) => [item.id, item]));
+  document.querySelectorAll("[data-episode-status]").forEach((slot) => {
+    const file = files.get(slot.dataset.episodeStatus);
+    if (file) slot.outerHTML = renderEpisodeStatus(media.id, file);
+  });
+}
+
+function movieStatus(item) {
+  const job = state.queue.find((candidate) => candidate.mediaId === item.id && isActiveJob(candidate));
+  return job ? job.status : item.downloadedCount ? "downloaded" : "";
+}
+
+function renderEpisodeStatus(mediaId, file) {
+  const status = fileStatus(mediaId, file);
+  return `<small class="episode-status is-${status || "available"}" data-episode-status="${escapeHtml(file.id)}">${STATUS_LABELS[status] || "Available"}</small>`;
+}
+
+function addButtonLabel(item, selectedCount) {
+  const episodes = `${selectedCount} episode${selectedCount === 1 ? "" : "s"}`;
+  if (item.type === "series") {
+    if (!selectedCount) return "Select episodes to download";
+    return state.forceDownload ? `Download ${episodes} again` : `Add ${episodes} to queue`;
+  }
+  const status = movieStatus(item);
+  if (status && status !== "downloaded") return "Already in the queue";
+  if (state.forceDownload) return "Download again";
+  return status ? "Already downloaded" : "Add to queue";
+}
+
+function canAddToQueue(item, selectedCount) {
+  if (item.type === "series") return selectedCount > 0;
+  const status = movieStatus(item);
+  return !status || (status === "downloaded" && state.forceDownload);
+}
 
 function selectedMedia() {
   return state.selected ? state.details.get(state.selected.id) || state.selected : null;
@@ -232,6 +333,7 @@ function render() {
             <div class="toolbar">
               <div class="segmented" id="type-tabs"></div>
               <div class="filters">
+                <label class="hide-downloaded"><input type="checkbox" id="hide-downloaded" ${state.hideDownloaded ? "checked" : ""}><span class="check-ui">${icons.check}</span>Hide downloaded</label>
                 <select id="genre" aria-label="Filter by group"></select>
                 <select id="sort" aria-label="Sort library">
                   <option value="title" ${state.sort === "title" ? "selected" : ""}>Title A–Z</option>
@@ -288,13 +390,18 @@ function updateCounts() {
     : `${formatNumber(state.selectedType === "all" ? state.counts.movie + state.counts.series : state.counts[state.selectedType])} titles`);
 }
 
-function renderCard(item) {
+function renderCard(item, jobs) {
   return `
                 <button class="media-card ${state.selected?.id === item.id ? "selected" : ""}" data-media="${escapeHtml(item.id)}">
-                  ${mediaPoster(item)}
+                  <span class="poster-frame">${mediaPoster(item)}<span data-badge="${escapeHtml(item.id)}">${renderBadge(item, jobs)}</span></span>
                   <span class="media-title">${escapeHtml(item.title)}</span>
                   <span class="media-meta">${[item.year, item.type === "series" ? `${item.episodeCount} episodes` : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
                 </button>`;
+}
+
+function renderCards(items) {
+  const active = activeJobsByMedia();
+  return items.map((item) => renderCard(item, active.get(item.id))).join("");
 }
 
 function renderEmptyLibrary() {
@@ -316,7 +423,7 @@ function updateLibraryView() {
   document.querySelector("#genre").innerHTML = `<option value="all">All groups</option>${state.groups.map((group) => `<option value="${escapeHtml(group)}" ${state.genre === group ? "selected" : ""}>${escapeHtml(group)}</option>`).join("")}`;
   document.querySelector("#media-grid").innerHTML = state.loading
     ? Array.from({ length: 12 }, () => '<div class="media-card skeleton"><div></div><span></span><small></small></div>').join("")
-    : state.library.length ? state.library.map(renderCard).join("") : renderEmptyLibrary();
+    : state.library.length ? renderCards(state.library) : renderEmptyLibrary();
   updateResults();
   updateInspector();
 }
@@ -583,7 +690,7 @@ function renderInspector(item) {
             <h2>${escapeHtml(displayItem.title)}</h2>
             <div class="metadata">
               <span>${displayItem.year || "Unknown year"}</span><i></i><span>${escapeHtml(item.group)}</span>
-              ${item.type === "series" ? `<i></i><span>${item.episodeCount} episodes</span>` : ""}
+              ${item.type === "series" ? `<i></i><span>${item.episodeCount} episodes</span>${item.downloadedCount ? `<i></i><span>${item.downloadedCount} downloaded</span>` : ""}` : ""}
             </div>
           </div>
           ${monitoredItem ? `<span class="metadata-state ${escapeHtml(monitoredItem.metadataState)}">${escapeHtml(monitoredItem.metadataState.replace("-", " "))}</span>` : ""}
@@ -612,7 +719,7 @@ function renderInspector(item) {
         <span class="override-check">${icons.check}</span>
         <span><strong>Override completed download</strong><small>Download again and replace the destination file after completion.</small></span>
       </label>
-      <button class="primary-button ${state.forceDownload ? "is-override" : ""}" id="add-queue" ${item.type === "series" && !selectedCount ? "disabled" : ""}>${icons.download}<span>${state.forceDownload ? (item.type === "series" ? `Download ${selectedCount} episode${selectedCount === 1 ? "" : "s"} again` : "Download again") : (item.type === "series" ? `Add ${selectedCount} episode${selectedCount === 1 ? "" : "s"} to queue` : "Add to queue")}</span></button>
+      <button class="primary-button ${state.forceDownload ? "is-override" : ""}" id="add-queue" data-status="${item.type === "movie" ? movieStatus(item) : ""}" ${canAddToQueue(item, selectedCount) ? "" : "disabled"}>${icons.download}<span>${addButtonLabel(item, selectedCount)}</span></button>
       </div>
     </section>`;
 }
@@ -720,7 +827,7 @@ function renderSeason(item, season, selectedIds) {
               <span class="check-ui">${icons.check}</span>
               <span class="episode-number">${String(episode.episode || 0).padStart(2, "0")}</span>
               <strong>${escapeHtml(episode.title.replace(item.title, "").replace(/\bS\d{1,2}\s*E\d{1,3}\b/i, "").replace(/^[-\s]+/, "") || `Episode ${episode.episode}`)}</strong>
-              <small>Available</small>
+              ${renderEpisodeStatus(item.id, episode)}
             </label>`).join("")}
         </div>` : ""}
     </section>`;
@@ -923,6 +1030,7 @@ function bindEvents() {
   });
   document.querySelector("#genre")?.addEventListener("change", (event) => { state.genre = event.target.value; loadLibrary({ quiet: true }); });
   document.querySelector("#sort")?.addEventListener("change", (event) => { state.sort = event.target.value; loadLibrary({ quiet: true }); });
+  document.querySelector("#hide-downloaded")?.addEventListener("change", (event) => { state.hideDownloaded = event.target.checked; loadLibrary({ quiet: true }); });
   document.querySelector("#refresh")?.addEventListener("click", refreshLibrary);
   bindNoticeEvents();
   document.querySelector("#open-settings")?.addEventListener("click", () => {
@@ -1057,7 +1165,7 @@ function selectMedia(id) {
   state.selected = item;
   state.detailOpen = true;
   state.forceDownload = false;
-  state.expandedSeason = state.details.get(id)?.seasons[0] || null;
+  state.expandedSeason = state.details.has(id) ? firstOpenSeason(state.details.get(id)) : null;
   document.querySelectorAll(".media-card.selected").forEach((card) => card.classList.remove("selected"));
   document.querySelector(`[data-media="${CSS.escape(id)}"]`)?.classList.add("selected");
   updateInspector({ keepScroll: false });
@@ -1149,6 +1257,7 @@ function libraryParams(offset = 0) {
   const params = new URLSearchParams({ sort: state.sort, limit: PAGE_SIZE, offset });
   if (state.selectedType !== "all") params.set("type", state.selectedType);
   if (state.genre !== "all") params.set("group", state.genre);
+  if (state.hideDownloaded) params.set("hide", "downloaded");
   if (state.search.trim()) params.set("search", state.search.trim());
   return params;
 }
@@ -1206,7 +1315,7 @@ async function loadMore() {
     state.library.push(...added);
     state.nextOffset += data.items.length;
     state.total = data.items.length ? data.total : state.nextOffset;
-    document.querySelector("#media-grid")?.insertAdjacentHTML("beforeend", added.map(renderCard).join(""));
+    document.querySelector("#media-grid")?.insertAdjacentHTML("beforeend", renderCards(added));
   } catch {
     if (request !== libraryRequest) return;
     state.loadMoreFailed = true;
@@ -1256,8 +1365,15 @@ async function addSelectedToQueue() {
     return;
   }
   state.forceDownload = false;
+  state.selectedEpisodes.set(media.id, new Set());
   updateInspector();
   toast(`${media.type === "series" ? `${data.items.length} episode${data.items.length === 1 ? "" : "s"} of ${media.title}` : media.title} added to the queue`, { view: "queue", action: "View queue" });
+}
+
+// Opens the first season that still has something to download.
+function firstOpenSeason(series) {
+  const open = series.items.filter((episode) => !fileStatus(series.id, episode)).map((episode) => episode.season);
+  return series.seasons.find((season) => open.includes(season)) || series.seasons[0] || null;
 }
 
 async function loadMediaDetails(mediaId) {
@@ -1270,9 +1386,9 @@ async function loadMediaDetails(mediaId) {
     if (!response.ok) throw new Error(data.error || "Could not load series details");
     state.details.set(mediaId, data.item);
     if (!state.selectedEpisodes.has(mediaId)) {
-      state.selectedEpisodes.set(mediaId, new Set(data.item.items.map((episode) => episode.id)));
+      state.selectedEpisodes.set(mediaId, new Set(data.item.items.filter((episode) => !fileStatus(mediaId, episode)).map((episode) => episode.id)));
     }
-    state.expandedSeason = data.item.seasons[0] || null;
+    state.expandedSeason = firstOpenSeason(data.item);
     if (state.selected?.id === mediaId) updateInspector();
   } catch (error) {
     toast(error.message, { error: true });
@@ -1284,6 +1400,7 @@ async function loadQueue() {
   const data = await response.json();
   state.queue = data.items || [];
   updateQueue();
+  updateDownloadStatus();
 }
 
 async function loadMonitored() {
@@ -1622,8 +1739,11 @@ async function saveSettings(event, options = {}) {
 
 const events = new EventSource("/api/events");
 events.addEventListener("queue", (event) => {
+  const previous = state.queue;
   state.queue = JSON.parse(event.data);
+  recordFinishedJobs(previous);
   updateQueue();
+  updateDownloadStatus();
 });
 events.addEventListener("progress", (event) => updateQueueProgress(JSON.parse(event.data)));
 events.addEventListener("library", (event) => {

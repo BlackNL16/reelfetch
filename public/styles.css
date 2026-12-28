@@ -83,7 +83,7 @@ main { min-width: 0; }
 .workspace { display: grid; grid-template-columns: minmax(520px, 1fr) 470px; min-height: calc(100vh - 70px); }
 .library-panel { min-width: 0; padding: 18px 14px 36px; border-right: 1px solid var(--line); }
 .toolbar, .filters, .segmented, .results-line, .queue-heading, .queue-row, .queue-stats { display: flex; align-items: center; }
-.toolbar { justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.toolbar { flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .segmented { gap: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 5px; }
 .segmented button { height: 36px; padding: 0 16px; border: 0; border-radius: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 700; }
 .segmented button.active { background: var(--accent); color: white; box-shadow: none; }
@@ -106,6 +106,12 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .poster-copy { position: absolute; z-index: 3; left: 14px; right: 14px; bottom: 14px; display: grid; gap: 3px; text-shadow: 0 2px 8px rgb(0 0 0 / 65%); }
 .poster-copy strong { font: 700 13px/1.12 "Manrope", sans-serif; }
 .poster-copy small { color: rgb(255 255 255 / 62%); font-size: 8px; text-transform: uppercase; letter-spacing: .1em; }
+.poster-frame { position: relative; display: block; }
+.status-badge { position: absolute; z-index: 4; top: 7px; left: 7px; max-width: calc(100% - 14px); overflow: hidden; padding: 3px 7px; border-radius: 3px; background: #14324d; color: #a9d4ff; font-size: 11px; font-weight: 700; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; box-shadow: 0 1px 5px rgb(0 0 0 / 50%); }
+.status-badge.is-downloading { background: #1a6fc2; color: #fff; }
+.status-badge.is-downloaded { background: #1c5a3a; color: #b9f3d0; }
+.status-badge.is-partial { background: #1b3a2b; color: #a5dfbd; }
+.status-badge.is-paused { background: #3b424d; color: #dfe4ea; }
 .media-title { display: block; overflow: hidden; margin-top: 10px; color: #e2e5eb; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .media-meta { display: block; overflow: hidden; margin-top: 3px; color: var(--faint); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -143,12 +149,20 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .season-chevron svg { width: 14px; }
 .season-block.expanded .season-chevron { transform: rotate(90deg); }
 .episode-table { border-top: 1px solid var(--line); }
-.episode-head, .episode-row { display: grid; grid-template-columns: 24px 26px minmax(0, 1fr) 62px; align-items: center; gap: 7px; min-height: 36px; padding: 0 8px; }
+.episode-head, .episode-row { display: grid; grid-template-columns: 24px 26px minmax(0, 1fr) 82px; align-items: center; gap: 7px; min-height: 36px; padding: 0 8px; }
 .episode-head { min-height: 29px; background: #0a151f; color: var(--faint); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
 .episode-row { border-top: 1px solid #172936; color: var(--muted); cursor: pointer; font-size: 12px; }
 .episode-row:hover { background: #10202d; }
 .episode-row strong { overflow: hidden; color: #bec8d2; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .episode-row small { color: #63c785; font-size: 12px; }
+.episode-row small.is-available { color: var(--faint); }
+.episode-row small.is-queued, .episode-row small.is-paused { color: #a9b6c4; }
+.episode-row small.is-downloading { color: #6db4ff; }
+.hide-downloaded { position: relative; display: flex; align-items: center; gap: 8px; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.hide-downloaded input { position: absolute; opacity: 0; }
+.hide-downloaded input:checked + .check-ui { border-color: var(--accent); background: var(--accent); }
+.hide-downloaded input:checked + .check-ui svg { opacity: 1; }
+.hide-downloaded input:focus-visible + .check-ui { outline: 2px solid var(--accent); outline-offset: 2px; }
 .episode-number { color: var(--faint); font-variant-numeric: tabular-nums; }
 .episode-loading { padding: 24px; color: var(--muted); text-align: center; font-size: 12px; }
 .download-override { display: grid; grid-template-columns: 17px 1fr; align-items: start; gap: 9px; margin: 10px 0; padding: 10px; border: 1px solid var(--line); border-radius: 4px; background: #0d1b27; cursor: pointer; }
@@ -495,6 +509,7 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
   .segmented { align-self: flex-start; }
   .filters { display: grid; grid-template-columns: 1fr 1fr; }
   .filters select { width: 100%; }
+  .hide-downloaded { grid-column: 1 / -1; min-height: 32px; }
   .media-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 13px; }
   .filters select { max-width: none; }
   .library-panel { padding-bottom: 84px; }
