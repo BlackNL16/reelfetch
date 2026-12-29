@@ -77,7 +77,7 @@ docker run -d \
   blacknl/reelfetch:latest
 ```
 
-Use `blacknl/reelfetch:1.2.0` instead of `latest` when you want to pin a
+Use `blacknl/reelfetch:1.2.1` instead of `latest` when you want to pin a
 specific release.
 
 ## Portainer
@@ -104,6 +104,7 @@ In **Docker → Add Container**, enable Advanced View and configure:
 | Repository | `blacknl/reelfetch:latest` |
 | Network Type | `bridge` |
 | WebUI | `http://[IP]:[PORT:8787]/` |
+| Icon URL | `https://raw.githubusercontent.com/BlackNL16/reelfetch/main/docs/images/logo.png` |
 | Container port | `8787` mapped to host `8787` |
 | App data | `/mnt/user/appdata/reelfetch` → `/app/data` |
 | Downloads | `/mnt/user/downloads` → `/downloads` |

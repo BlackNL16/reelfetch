@@ -143,6 +143,11 @@ ${base}/series/2.ts`);
   const forms = await api("PUT", "/api/settings", { authMode: "forms", basicUsername: "admin", basicPassword: "first-password" });
   assert.equal(forms.body.signInAgain, true);
   assert.equal((await api("GET", "/api/library")).status, 401);
+  // The sign-in page can show the logo, and other files stay closed.
+  const file = (name) => fetch(`http://127.0.0.1:${port}${name}`, { redirect: "manual" });
+  assert.equal((await file("/logo.svg")).headers.get("content-type"), "image/svg+xml");
+  assert.equal((await file("/favicon.png")).headers.get("content-type"), "image/png");
+  assert.equal((await file("/app.js")).status, 302);
   cookie = await signIn("first-password");
   const other = await signIn("first-password");
   assert.equal(fs.readFileSync(path.join(directory, "data", "reelfetch.db-wal")).includes(cookie.split("=")[1]), false);

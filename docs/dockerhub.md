@@ -60,7 +60,7 @@ and [Unraid](https://github.com/BlackNL16/reelfetch/blob/main/docs/deployment.md
 | --- | --- |
 | `latest` | The newest build |
 | `1.2` | The newest release within 1.2 |
-| `1.2.0` | One fixed release |
+| `1.2.1` | One fixed release |
 
 All images support `linux/amd64` and `linux/arm64`. The
 [changelog](https://github.com/BlackNL16/reelfetch/blob/main/CHANGELOG.md) lists

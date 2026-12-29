@@ -10,6 +10,7 @@
   <Project>https://github.com/BlackNL16/reelfetch</Project>
   <Overview>Browse and download movie and series entries from an M3U playlist, and import them into Sonarr and Radarr. Live TV entries are ignored.</Overview>
   <Category>Downloaders:</Category>
+  <Icon>https://raw.githubusercontent.com/BlackNL16/reelfetch/main/docs/images/logo.png</Icon>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/BlackNL16/reelfetch/main/deploy/unraid-reelfetch.xml</TemplateURL>
   <ExtraParams>--stop-timeout=20</ExtraParams>

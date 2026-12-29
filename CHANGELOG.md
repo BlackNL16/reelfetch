@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1 - 2026-12-29
+
+### Added
+
+- A ReelFetch logo, in the app, on the sign-in page, in the browser tab, and in the
+  Unraid template
+
 ## 1.2.0 - 2026-12-28
 
 ### Added

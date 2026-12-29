@@ -769,13 +769,17 @@ function authenticatedSession(request) {
   return { ...session, user };
 }
 
+// The sign-in page and the browser tab need these before anyone is signed in.
+const PUBLIC_IMAGES = new Set(["/logo.svg", "/favicon.svg", "/favicon.png", "/apple-touch-icon.png"]);
+
 function isPublicPath(pathname) {
   return pathname === "/api/auth/status"
     || pathname === "/api/health"
     || pathname === "/auth/login"
     || pathname === "/auth/local"
     || pathname === "/auth/callback"
-    || pathname === "/auth/logout";
+    || pathname === "/auth/logout"
+    || PUBLIC_IMAGES.has(pathname);
 }
 
 function authenticationResult(request, pathname) {
@@ -825,11 +829,11 @@ function base64Url(buffer) {
 function loginPage(error = "", csrfToken = "", options = {}) {
   const local = options.local === true || settings.authMode === "forms";
   if (local) {
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><style>
-    :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:#2789e8}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 22px;color:#94a3b2;font-size:13px;line-height:1.5}form{display:grid;gap:12px}label{display:grid;gap:6px;color:#b8c5d0;font-size:11px;font-weight:700}input{height:42px;padding:0 12px;border:1px solid #26394a;border-radius:4px;outline:0;background:#09131d;color:#fff;font:inherit}input:focus{border-color:#2789e8;box-shadow:0 0 0 2px #2789e824}button{height:42px;margin-top:4px;border:0;border-radius:4px;background:#2789e8;color:#fff;font-weight:750;cursor:pointer}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><span class="mark">↓</span>ReelFetch</div><h1>${options.backup ? "Emergency local sign in" : "Sign in"}</h1><p>${options.backup ? "Use a local administrator account if the OpenID provider is unavailable." : "Enter your ReelFetch credentials to continue."}</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<form method="post" action="${options.backup ? "/auth/local" : "/auth/login"}"><input type="hidden" name="csrf" value="${escapeHtmlServer(csrfToken)}"><label>Username<input name="username" autocomplete="username" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button type="submit">Sign in</button></form></main></body></html>`;
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="48x48"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>
+    :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{width:36px;height:36px}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 22px;color:#94a3b2;font-size:13px;line-height:1.5}form{display:grid;gap:12px}label{display:grid;gap:6px;color:#b8c5d0;font-size:11px;font-weight:700}input{height:42px;padding:0 12px;border:1px solid #26394a;border-radius:4px;outline:0;background:#09131d;color:#fff;font:inherit}input:focus{border-color:#2789e8;box-shadow:0 0 0 2px #2789e824}button{height:42px;margin-top:4px;border:0;border-radius:4px;background:#2789e8;color:#fff;font-weight:750;cursor:pointer}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><img class="mark" src="/logo.svg" alt="">ReelFetch</div><h1>${options.backup ? "Emergency local sign in" : "Sign in"}</h1><p>${options.backup ? "Use a local administrator account if the OpenID provider is unavailable." : "Enter your ReelFetch credentials to continue."}</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<form method="post" action="${options.backup ? "/auth/local" : "/auth/login"}"><input type="hidden" name="csrf" value="${escapeHtmlServer(csrfToken)}"><label>Username<input name="username" autocomplete="username" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button type="submit">Sign in</button></form></main></body></html>`;
   }
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><style>
-  :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:#2789e8}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 24px;color:#94a3b2;font-size:13px;line-height:1.5}a{display:block;padding:12px;border-radius:4px;background:#2789e8;color:#fff;text-align:center;text-decoration:none;font-size:13px;font-weight:700}.backup{margin-top:14px;background:transparent;color:#8fa4b7;font-size:11px}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><span class="mark">↓</span>ReelFetch</div><h1>Sign in</h1><p>Continue with your OpenID Connect provider to access your media library.</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<a href="/auth/login?start=1">Continue with OpenID Connect</a><a class="backup" href="/auth/local">Emergency local sign in</a></main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · ReelFetch</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.png" type="image/png" sizes="48x48"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><style>
+  :root{color-scheme:dark;font-family:system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111a;color:#edf3f8}.card{width:min(390px,calc(100% - 32px));padding:30px;border:1px solid #26394a;border-radius:6px;background:#0d1924;box-shadow:0 24px 70px #0008}.brand{display:flex;align-items:center;gap:10px;margin-bottom:26px;font-size:21px;font-weight:800}.mark{width:36px;height:36px}h1{margin:0 0 8px;font-size:23px}p{margin:0 0 24px;color:#94a3b2;font-size:13px;line-height:1.5}a{display:block;padding:12px;border-radius:4px;background:#2789e8;color:#fff;text-align:center;text-decoration:none;font-size:13px;font-weight:700}.backup{margin-top:14px;background:transparent;color:#8fa4b7;font-size:11px}.error{margin-bottom:16px;padding:10px;border:1px solid #9d3d49;background:#351820;color:#ffbbc3;font-size:12px}</style></head><body><main class="card"><div class="brand"><img class="mark" src="/logo.svg" alt="">ReelFetch</div><h1>Sign in</h1><p>Continue with your OpenID Connect provider to access your media library.</p>${error ? `<div class="error">${escapeHtmlServer(error)}</div>` : ""}<a href="/auth/login?start=1">Continue with OpenID Connect</a><a class="backup" href="/auth/local">Emergency local sign in</a></main></body></html>`;
 }
 
 async function readForm(request) {
@@ -2378,7 +2382,8 @@ async function serveStatic(requestPath, response) {
       ".html": "text/html; charset=utf-8",
       ".css": "text/css; charset=utf-8",
       ".js": "text/javascript; charset=utf-8",
-      ".svg": "image/svg+xml"
+      ".svg": "image/svg+xml",
+      ".png": "image/png"
     }[path.extname(file)] || "application/octet-stream";
     response.writeHead(200, { "content-type": type, "cache-control": "no-cache" });
     response.end(data);

@@ -1,3 +1,5 @@
+<img src="docs/images/logo.png" alt="" width="88" height="88">
+
 # ReelFetch
 
 ReelFetch is a self-hosted web app for browsing and downloading the movies and

@@ -316,7 +316,7 @@ function render() {
   app.innerHTML = `
     <div class="shell">
       <aside class="sidebar">
-        <div class="brand"><span class="brand-mark">${icons.download}</span><span>ReelFetch</span></div>
+        <div class="brand"><img class="brand-mark" src="/logo.svg" alt="" width="34" height="34"><span>ReelFetch</span></div>
         <nav>
           <button class="nav-item ${activeNav === "library" ? "active" : ""}" data-view="library">${icons.library}<span>Library</span></button>
           <button class="nav-item ${activeNav === "movie" ? "active" : ""}" data-view="movies">${icons.movie}<span>Movies</span><small id="movie-count"></small></button>
