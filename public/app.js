@@ -1490,9 +1490,11 @@ function openNew() {
 async function loadNewCount() {
   const since = lastNewVisit();
   const response = await fetch(`/api/new-titles?since=${since}`).catch(() => null);
+  if (!response?.ok) return;
+  const { count } = await response.json();
   // The New page may have been opened in the meantime.
-  if (!response?.ok || since !== lastNewVisit()) return;
-  state.newCount = (await response.json()).count;
+  if (since !== lastNewVisit()) return;
+  state.newCount = count;
   updateCounts();
 }
 
