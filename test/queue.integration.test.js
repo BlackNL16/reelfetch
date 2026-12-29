@@ -259,7 +259,7 @@ test("orders and cancels waiting jobs in groups", async (context) => {
 });
 
 test("an episode that is listed twice is downloaded once", async (context) => {
-  const app = await startApp(context);
+  const app = await start(context);
   const [job, ...others] = await app.add("Listed Twice");
   assert.equal(others.length, 0);
   // The other copy would write to the same file while this one is waiting.
