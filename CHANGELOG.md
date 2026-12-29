@@ -14,6 +14,8 @@ ReelFetch starts keeping track after this update, so the New page is empty at fi
 
 ## 1.2.1 - 2026-12-29
 
+Published as part of 1.3.0.
+
 ### Added
 
 - A ReelFetch logo, in the app, on the sign-in page, in the browser tab, and in the

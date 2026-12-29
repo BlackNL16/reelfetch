@@ -11,6 +11,7 @@ Live TV entries are ignored.
 ## Features
 
 - Search and filter movies and series together, and see what you already have
+- See what is new in the playlist, and hide groups you never use
 - A download queue with pause, resume, retry, and priorities, per item or series
 - Downloads that continue where they stopped after a dropped connection or restart
 - Automatic downloads for monitored titles, or only for what Sonarr or Radarr misses
@@ -63,7 +64,8 @@ titles in those groups keep working.
 
 Labels on posters and episodes show what is queued, downloading, paused, or
 downloaded. **Hide downloaded** leaves out titles you have completely. Opening a
-series selects only the episodes you still need.
+series selects only the episodes you still need. When a playlist lists an episode
+twice, ReelFetch selects the first and marks the second as "other version".
 
 "Downloaded" means ReelFetch has downloaded the file before. The label stays when
 Sonarr or Radarr moves the file, or when you delete it. To download something
@@ -150,7 +152,8 @@ import.
 A title must already exist in Sonarr or Radarr. ReelFetch matches it by the ID
 pinned under **Monitored**, or by an unambiguous title. Notes such as `4K HDR` or
 `(NL Gesproken)` are left out of the comparison. A movie that is not pinned needs its
-release year in the title, or the same title and TMDB poster as in Radarr. ReelFetch never adds or deletes titles there.
+release year in the title, or the same title and TMDB poster as in Radarr. ReelFetch
+never adds or deletes titles there.
 
 ## Notifications
 
@@ -213,11 +216,12 @@ https://your-reelfetch-host.example/auth/local
 
 ## Data and privacy
 
-Settings, users, monitored titles, the queue, and the download history are stored
-in `data/reelfetch.db`. The last playlist is kept beside it, so the library is
-available right after a restart, even when the provider is not. Keep this folder
-private, because both files contain provider and account details. The playlist address and stream addresses, which often
-contain your provider login, are not sent to the browser. Saved API keys,
+Settings, users, monitored titles, the queue, the download history, and the date each
+title was first seen are stored in `data/reelfetch.db`. The last playlist is kept
+beside it, so the library is available right after a restart, even when the provider is
+not. Keep this folder private, because both files contain provider and account details.
+The playlist address and stream addresses, which often contain your provider login, are
+not sent to the browser. Saved API keys,
 tokens, and passwords are not shown again.
 
 ## Development
@@ -243,7 +247,8 @@ the main options.
 
 GitHub Actions runs the tests, and then publishes `linux/amd64` and `linux/arm64`
 images to `blacknl/reelfetch`. A push to `main` updates `latest`. When the version
-in `package.json` is new, it is published too, for example as `1.1.0` and `1.1`.
+in `package.json` is new, it is published too, for example as `1.3.0` and `1.3`.
+The tests check that the changelog and the guides mention the new version.
 Published versions are not changed afterwards. The workflow needs a repository secret
 named `DOCKERHUB_TOKEN`, with a Docker Hub token that can read, write, and delete.
 

@@ -231,4 +231,6 @@ SQLite database on an unreliable network filesystem.
 | Sonarr or Radarr cannot see the files | Compare the mounts, and enter the path the app uses |
 | Sonarr or Radarr could not import a file | Give the app write access to the download folder, and check its log |
 | The queue waits for free disk space | Free some space, or lower **Keep disk space free** under **Settings → General** |
+| A title or group is missing from the library | Check **Settings → Groups**, and adult content under **Settings → General** |
+| The New page is empty | It only shows what is added after the first playlist was read with version 1.3.0 or newer |
 | "No clear match" for an import | Add the title in Sonarr or Radarr, or match it under **Monitored** |
