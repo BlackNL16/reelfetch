@@ -13,10 +13,16 @@
   "F1 Races 2025 S2025 E14", are grouped into one series
 - The type in the stream address and the playlist group decide whether something is a
   movie or a series, and no longer a word like "Show" in the title
+- More titles are matched with Sonarr and Radarr, such as "Baptiste - 2019",
+  "1: Iron Man (2008) 4K HDR", and "Aladdin (2019)(NL Gesproken)"
+- Movies without a year are matched by their TMDB poster when Radarr has the same one
 
 ### Fixed
 
 - TV channels with "Series" or "Movies" in their name stay out of the library
+- An episode that is listed twice is downloaded once. Both copies used to be written to
+  the same file. The page shows the second one as "other version"
+- "1917" and "1923" are read as a name and no longer as a release year
 - Specials (season 0) can be selected
 - Titles such as "Dune: Part Two" keep the word before the colon
 - The details panel is no longer cut off in narrower windows

@@ -138,8 +138,9 @@ Empty season and series folders are removed from the download folder after an
 import.
 
 A title must already exist in Sonarr or Radarr. ReelFetch matches it by the ID
-pinned under **Monitored**, or by an unambiguous title. A movie that is not pinned
-needs its release year in the title. ReelFetch never adds or deletes titles there.
+pinned under **Monitored**, or by an unambiguous title. Notes such as `4K HDR` or
+`(NL Gesproken)` are left out of the comparison. A movie that is not pinned needs its
+release year in the title, or the same TMDB poster as in Radarr. ReelFetch never adds or deletes titles there.
 
 ## Notifications
 

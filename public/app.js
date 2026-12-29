@@ -816,7 +816,7 @@ function renderInspector(item) {
       ${item.type === "series" ? `
         <div class="episode-toolbar">
           <strong>Episodes</strong>
-          <button id="toggle-all-episodes" ${!hasEpisodes ? "disabled" : ""}>${selectedCount === item.episodeCount ? "Clear all" : "Select all"}</button>
+          <button id="toggle-all-episodes" ${!hasEpisodes ? "disabled" : ""}>${hasEpisodes && item.type === "series" && selectedCount >= firstVersions(item.items).length ? "Clear all" : "Select all"}</button>
         </div>
         <div class="season-browser">
           ${!hasEpisodes ? `<div class="episode-loading">Loading episode list…</div>` : seasons.map((season) => renderSeason(item, season, selectedIds)).join("")}
@@ -917,21 +917,31 @@ function episodeName(series, episode) {
     .replace(/^[\s\-_.:|]+/, "") || `Episode ${episode.episode ?? ""}`.trim();
 }
 
+// Some playlists list an episode twice. Selecting a season takes the first one.
+function firstVersions(items) {
+  const seen = new Set();
+  return items.filter((episode) => {
+    const number = `${episode.season}x${episode.episode}`;
+    return !seen.has(number) && seen.add(number);
+  });
+}
+
 function renderSeason(item, season, selectedIds) {
   const episodes = item.items.filter((episode) => episode.season === season).sort((a, b) => a.episode - b.episode);
+  const first = new Set(firstVersions(episodes));
   const selectedInSeason = episodes.filter((episode) => selectedIds.has(episode.id)).length;
   const expanded = state.expandedSeason === season;
   return `
     <section class="season-block ${expanded ? "expanded" : ""}">
       <div class="season-row">
         <label class="table-check">
-          <input type="checkbox" data-season-check="${season}" ${selectedInSeason === episodes.length ? "checked" : ""}>
+          <input type="checkbox" data-season-check="${season}" ${selectedInSeason >= first.size ? "checked" : ""}>
           <span>${icons.check}</span>
         </label>
         <button class="season-expand" data-expand-season="${season}">
           <span class="season-chevron">${icons.chevron}</span>
           <strong>${season === 0 ? "Specials" : `Season ${season}`}</strong>
-          <small>${selectedInSeason} of ${episodes.length} selected</small>
+          <small>${selectedInSeason} of ${first.size} selected</small>
         </button>
       </div>
       ${expanded ? `
@@ -942,7 +952,7 @@ function renderSeason(item, season, selectedIds) {
               <input type="checkbox" data-episode-id="${episode.id}" ${selectedIds.has(episode.id) ? "checked" : ""}>
               <span class="check-ui">${icons.check}</span>
               <span class="episode-number">${String(episode.episode || 0).padStart(2, "0")}</span>
-              <strong>${escapeHtml(episodeName(item, episode))}</strong>
+              <strong>${escapeHtml(episodeName(item, episode))}${first.has(episode) ? "" : " (other version)"}</strong>
               ${renderEpisodeStatus(item.id, episode)}
             </label>`).join("")}
         </div>` : ""}
@@ -1287,10 +1297,9 @@ function bindInspectorEvents() {
   document.querySelectorAll("[data-season-check]").forEach((input) => input.addEventListener("change", () => {
     const media = selectedMedia();
     const selected = state.selectedEpisodes.get(media.id) || new Set();
-    media.items.filter((episode) => episode.season === Number(input.dataset.seasonCheck)).forEach((episode) => {
-      if (input.checked) selected.add(episode.id);
-      else selected.delete(episode.id);
-    });
+    const episodes = media.items.filter((episode) => episode.season === Number(input.dataset.seasonCheck));
+    if (input.checked) firstVersions(episodes).forEach((episode) => selected.add(episode.id));
+    else episodes.forEach((episode) => selected.delete(episode.id));
     state.selectedEpisodes.set(media.id, selected);
     updateInspector();
   }));
@@ -1305,7 +1314,8 @@ function bindInspectorEvents() {
   document.querySelector("#toggle-all-episodes")?.addEventListener("click", () => {
     const media = selectedMedia();
     const current = state.selectedEpisodes.get(media.id) || new Set();
-    state.selectedEpisodes.set(media.id, current.size === media.items.length ? new Set() : new Set(media.items.map((episode) => episode.id)));
+    const episodes = firstVersions(media.items);
+    state.selectedEpisodes.set(media.id, current.size >= episodes.length ? new Set() : new Set(episodes.map((episode) => episode.id)));
     updateInspector();
   });
   document.querySelector("#add-queue")?.addEventListener("click", addSelectedToQueue);
@@ -1595,7 +1605,7 @@ async function loadMediaDetails(mediaId) {
     if (!response.ok) throw new Error(data.error || "Could not load series details");
     state.details.set(mediaId, data.item);
     if (!state.selectedEpisodes.has(mediaId)) {
-      state.selectedEpisodes.set(mediaId, new Set(data.item.items.filter((episode) => !fileStatus(mediaId, episode)).map((episode) => episode.id)));
+      state.selectedEpisodes.set(mediaId, new Set(firstVersions(data.item.items).filter((episode) => !fileStatus(mediaId, episode)).map((episode) => episode.id)));
     }
     state.expandedSeason = firstOpenSeason(data.item);
     if (state.selected?.id === mediaId) updateInspector();

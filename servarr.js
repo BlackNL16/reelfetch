@@ -16,6 +16,31 @@ function withoutYear(value) {
   return compact(String(value || "").replace(/\((?:19|20)\d{2}\)/g, " ")) || compact(value);
 }
 
+// Leaves the name of a playlist title: "1: Iron Man (2008) 4K HDR" becomes
+// "Iron Man", and "Baptiste - 2019" becomes "Baptiste".
+function plainTitle(value) {
+  const title = String(value || "").trim();
+  const quality = /\b(?:2160p|1080p|720p|4k|uhd|hdr|sdr|web[- .]?dl|webrip|bluray|brrip|dvdrip|x26[45]|h26[45])\b/gi;
+  const plain = title
+    // Whatever follows the year is a note, such as the quality or the language.
+    .replace(/(\S)\s*\((?:19|20)\d{2}\).*$/, "$1")
+    .replace(/(\S)\s+[-–]\s+(?:19|20)\d{2}$/, "$1")
+    .replace(/\([^)]*\b(?:gesproken|dual audio|subs?)\b[^)]*\)/gi, " ")
+    // "24: Legacy" keeps its number. Only numbered 4K lists lose it.
+    .replace(/^\d{1,3}\s*:\s*/, (number) => title.search(quality) >= 0 ? "" : number)
+    .replace(quality, " ")
+    .replace(/\(\s*\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain || title;
+}
+
+// Playlists often use the same TMDB poster as Radarr. The size in the address
+// can differ, the file name does not.
+function posterName(url) {
+  return String(url || "").match(/^https?:\/\/image\.tmdb\.org\/t\/p\/[^/]+\/([\w-]+)\.\w+$/)?.[1] || null;
+}
+
 function names(entry) {
   return [entry.title, entry.originalTitle, ...(entry.alternateTitles || []).map((item) => item.title)].filter(Boolean);
 }
@@ -23,18 +48,30 @@ function names(entry) {
 // Finds the library entry for a download. A pinned TVDB or TMDB ID always wins.
 // Otherwise only an unambiguous title counts, because a wrong match would file
 // the download under another title.
-function findEntry(type, entries, { title, year = null, providerId = null }) {
+function findEntry(type, entries, { title, year = null, providerId = null, poster = null }) {
   if (providerId) {
     return entries.find((entry) => Number(type === "series" ? entry.tvdbId : entry.tmdbId) === Number(providerId)) || null;
   }
   const only = (matches) => matches.length === 1 ? matches[0] : null;
   if (year) {
-    const sameTitle = entries.filter((entry) => names(entry).some((name) => withoutYear(name) === withoutYear(title)));
-    return only(sameTitle.filter((entry) => Number(entry.year) === Number(year)))
-      || only(sameTitle.filter((entry) => Math.abs(Number(entry.year) - Number(year)) <= 1));
+    const plain = plainTitle(title);
+    // The last form also reads "Medisch Centrum West 2024", with a loose year.
+    for (const wanted of new Set([title, plain, plain.replace(/\s+(?:19|20)\d{2}$/, "")].map(withoutYear))) {
+      const sameTitle = entries.filter((entry) => names(entry).some((name) => withoutYear(name) === wanted));
+      const match = only(sameTitle.filter((entry) => Number(entry.year) === Number(year)))
+        || only(sameTitle.filter((entry) => Math.abs(Number(entry.year) - Number(year)) <= 1));
+      if (match) return match;
+      if (sameTitle.length) break;
+    }
   }
-  // Remakes often share a title, so a movie needs its year.
-  if (type === "movie") return null;
+  // Remakes often share a title, so a movie without a year needs the same poster.
+  if (type === "movie") {
+    const wanted = posterName(poster);
+    return wanted && !year
+      ? only(entries.filter((entry) => (entry.images || []).some((image) => posterName(image.remoteUrl) === wanted)))
+      : null;
+  }
+  if (year) return null;
   return only(entries.filter((entry) => compact(entry.title) === compact(title)))
     || only(entries.filter((entry) => names(entry).some((name) => compact(name) === compact(title))));
 }
@@ -51,10 +88,10 @@ function remotePath(relative, localRoot, remoteRoot, path) {
 // single command. Every file gets one report(file, status, message):
 //   imported, present (already in the library), rejected, skipped, or failed.
 // Connection problems are thrown. Files without a report can be tried again.
-async function importFiles({ type, title, year, providerId, season, files, entries, request, report, pollInterval = 250 }) {
+async function importFiles({ type, title, year, providerId, poster, season, files, entries, request, report, pollInterval = 250 }) {
   const service = serviceName(type);
   const reportAll = (status, message) => files.forEach((file) => report(file, status, message));
-  const entry = findEntry(type, entries, { title, year, providerId });
+  const entry = findEntry(type, entries, { title, year, providerId, poster });
   if (!entry) {
     return reportAll("skipped", type === "movie" && !year && !providerId
       ? "The title has no release year. Match it under Monitored first"
@@ -159,4 +196,4 @@ async function importFiles({ type, title, year, providerId, season, files, entri
   }
 }
 
-module.exports = { findEntry, importFiles, remotePath, serviceName };
+module.exports = { findEntry, importFiles, plainTitle, posterName, remotePath, serviceName };

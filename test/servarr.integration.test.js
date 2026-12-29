@@ -23,6 +23,24 @@ test("matches library entries only when the title is unambiguous", () => {
   assert.equal(id("movie", movies, { title: "Dune (2021)", year: 2021 }), 2);
   assert.equal(id("movie", movies, { title: "Dune" }), undefined);
   assert.equal(id("movie", movies, { title: "Leon (1995)", year: 1995 }), 3);
+
+  // Titles and posters the way playlists write them.
+  const poster = (size, name) => `https://image.tmdb.org/t/p/${size}/${name}.jpg`;
+  const library = [
+    { id: 1, title: "Iron Man", year: 2008 },
+    { id: 2, title: "Aladdin", year: 2019 },
+    { id: 3, title: "A Star Is Born", year: 2018, images: [{ coverType: "poster", remoteUrl: poster("original", "abc123") }] },
+    { id: 4, title: "24: Legacy", year: 2017 }
+  ];
+  assert.equal(id("movie", library, { title: "3: Iron Man (2008) 4K HDR", year: 2008 }), 1);
+  assert.equal(id("movie", library, { title: "Aladdin (2019)(NL en ENG Gesproken)", year: 2019 }), 2);
+  assert.equal(id("movie", library, { title: "24: Legacy (2017)", year: 2017 }), 4);
+  assert.equal(id("movie", library, { title: "A Star Is Born", poster: poster("w600_and_h900_bestv2", "abc123") }), 3);
+  assert.equal(id("movie", library, { title: "A Star Is Born", poster: poster("w500", "other") }), undefined);
+  const shows = [{ id: 1, title: "Baptiste", year: 2019 }, { id: 2, title: "1923", year: 2022 }, { id: 3, title: "Medisch Centrum West", year: 2024 }];
+  assert.equal(id("series", shows, { title: "Baptiste - 2019", year: 2019 }), 1);
+  assert.equal(id("series", shows, { title: "1923", year: null }), 2);
+  assert.equal(id("series", shows, { title: "Medisch Centrum West 2024", year: 2024 }), 3);
 });
 
 test("translates paths for Sonarr and Radarr", () => {

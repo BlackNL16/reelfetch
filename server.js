@@ -16,7 +16,7 @@ const {
   verify: verifySignature
 } = require("node:crypto");
 const { SqliteStore } = require("./storage");
-const { importFiles, remotePath, serviceName } = require("./servarr");
+const { importFiles, plainTitle, posterName, remotePath, serviceName } = require("./servarr");
 const { CHANNELS, checkChannel, createNotifier, mergeNotifications, publicNotifications, sendMessage } = require("./notify");
 
 loadEnv(path.join(__dirname, ".env"));
@@ -204,7 +204,8 @@ function isAdultEntry(group, title) {
 function extractYear(title) {
   const parenthesized = title.match(/\((19\d{2}|20\d{2})\)/);
   if (parenthesized) return Number(parenthesized[1]);
-  const matches = [...title.matchAll(/\b(19\d{2}|20\d{2})\b/g)];
+  // A year at the start is part of the name: "1917", "1971: The Year That…".
+  const matches = [...title.matchAll(/\b(19\d{2}|20\d{2})\b/g)].filter((match) => match.index > 0);
   return matches.length ? Number(matches.at(-1)[1]) : null;
 }
 
@@ -242,7 +243,7 @@ function parseM3U(text) {
     const attributes = parseAttributes(metadata);
     const rawTitle = listedTitle || attributes["tvg-name"] || "Untitled";
     const title = cleanTitle(attributes["tvg-name"] || rawTitle);
-    const group = attributes["group-title"] || "Uncategorized";
+    const group = attributes["group-title"]?.trim() || "Uncategorized";
     const type = classifyEntry(group, title, url, { typedAddresses });
     if (type === "live") continue;
     const episode = type === "series" ? episodeInfo(title) : null;
@@ -1116,17 +1117,12 @@ function normalizeMetadataTitle(value) {
 }
 
 function metadataSearchTitle(item) {
-  return cleanTitle(String(item.title || "")
-    .replace(/\b(?:2160p|1080p|720p|4k|uhd|hdr|sdr|web[- .]?dl|webrip|bluray|brrip|dvdrip|x26[45]|h26[45])\b/gi, " ")
-    .replace(/\s*\((?:19\d{2}|20\d{2})\)\s*/g, " ")
-    .replace(/^\s*\d+\s*:\s*/, "")
-    .replace(/\s+/g, " ")
-    .trim());
+  return cleanTitle(plainTitle(item.title));
 }
 
 function titleSimilarity(left, right) {
-  const a = normalizeMetadataTitle(left);
-  const b = normalizeMetadataTitle(right);
+  const a = historyTitle(left);
+  const b = historyTitle(right);
   if (!a || !b) return 0;
   if (a === b) return 1;
   if (a.includes(b) || b.includes(a)) return Math.min(a.length, b.length) / Math.max(a.length, b.length);
@@ -1146,7 +1142,9 @@ function titleSimilarity(left, right) {
 }
 
 function metadataConfidence(item, candidate) {
-  const titleScore = titleSimilarity(item.title, candidate.title);
+  // The playlist can only show this poster if it is the same movie.
+  if (candidate.poster && posterName(item.logo) && posterName(item.logo) === posterName(candidate.poster)) return 1;
+  const titleScore = titleSimilarity(plainTitle(item.title), candidate.title);
   const itemYear = Number(item.year) || null;
   const candidateYear = Number(candidate.year) || null;
   const yearScore = !itemYear || !candidateYear ? 0.1 : itemYear === candidateYear ? 0.2 : Math.abs(itemYear - candidateYear) === 1 ? 0.08 : -0.2;
@@ -1251,7 +1249,7 @@ async function lookupSkyHook(item, searchQuery = null, limit = 5) {
     const candidates = results.map((resource) => ({
       resource,
       metadata: mapMovieMetadata(resource),
-      confidence: metadataConfidence(item, { title: resource.title, year: resource.year })
+      confidence: metadataConfidence(item, { title: resource.title, year: resource.year, poster: providerImage(resource.images) })
     })).sort((left, right) => right.confidence - left.confidence);
     return { query, candidates: candidates.slice(0, limit), best: candidates[0] || null };
   }
@@ -2003,13 +2001,12 @@ function shouldQueueDownload({ force = false, active = false, completed = false,
 }
 
 function hasActiveQueueItem(media, item) {
-  const movieTarget = media.type === "movie"
-    ? targetFor({ type: media.type, parentTitle: media.title, item })
-    : null;
-  // Movie IDs can change with the stream URL, so also compare destinations.
+  const target = targetFor({ type: media.type, parentTitle: media.title, item });
+  // IDs can change with the stream URL, and playlists can list something twice,
+  // so also compare destinations.
   return queue.some((job) => ACTIVE_JOB_STATUSES.has(job.status)
     && ((job.mediaId === media.id && job.item.id === item.id)
-      || (movieTarget && job.type === "movie" && targetFor(job) === movieTarget)));
+      || (job.type === media.type && (job.item.episode ?? null) === (item.episode ?? null) && targetFor(job) === target)));
 }
 
 async function hasExistingDownload(media, item) {
@@ -2031,6 +2028,11 @@ async function hasExistingDownload(media, item) {
   return { completed: false, existing: true };
 }
 
+// Some playlists list an episode twice. Both would write to the same file.
+function withoutDoubles(media, items) {
+  return [...new Map(items.map((item) => [downloadKey(media, item), item]).reverse()).values()].reverse();
+}
+
 async function addToQueue(mediaId, selection = {}) {
   const media = library.find((item) => item.id === mediaId);
   if (!media) throw new Error("Media item was not found");
@@ -2039,7 +2041,7 @@ async function addToQueue(mediaId, selection = {}) {
   if (!selected.length) throw new Error("Select at least one episode");
   const force = selection.force === true;
   const wanted = [];
-  for (const item of selected) {
+  for (const item of withoutDoubles(media, selected)) {
     const active = hasActiveQueueItem(media, item);
     const status = force ? { completed: false, existing: false } : await hasExistingDownload(media, item);
     if (shouldQueueDownload({ force, active, ...status })) wanted.push(item);
@@ -2228,6 +2230,7 @@ async function runImportBatch(jobs) {
       title: parentTitle,
       year: extractYear(parentTitle),
       providerId: type === "series" ? pinned?.tvdbId : pinned?.tmdbId,
+      poster: library.find((entry) => entry.id === mediaId)?.logo,
       season: item.season,
       files,
       entries: await servarrLibrary(type),
@@ -2347,7 +2350,7 @@ async function reconcileMonitoredDownloads() {
       continue;
     }
     const missing = [];
-    for (const item of candidates) {
+    for (const item of withoutDoubles(media, candidates)) {
       if (!(await existingOrQueued(media, item))) missing.push(item);
     }
     if (!missing.length) continue;

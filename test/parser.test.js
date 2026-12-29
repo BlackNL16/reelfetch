@@ -275,3 +275,13 @@ test("normalizes the background monitoring interval", () => {
   assert.equal(monitorInterval(30, 15), 30);
   assert.equal(monitorInterval(5000, 15), 1440);
 });
+
+test("reads years and posters without mistaking a name for a year", () => {
+  const line = (title) => `#EXTINF:-1 group-title=" Movies ",${title}\nhttp://example.test/movie/${title.length}.mkv`;
+  const items = parseM3U(["#EXTM3U", line("1917"), line("2012 (2009)"), line("De Reddertjes - 1977")].join("\n"));
+  assert.deepEqual(Object.fromEntries(items.map((item) => [item.title, item.year])), { 1917: null, "2012 (2009)": 2009, "De Reddertjes - 1977": 1977 });
+  assert.equal(items[0].group, "Movies");
+  assert.equal(titleSimilarity("1917", "1917"), 1);
+  const poster = (size) => `https://image.tmdb.org/t/p/${size}/abc.jpg`;
+  assert.equal(metadataConfidence({ title: "Andere titel", logo: poster("w500") }, { title: "Other title", poster: poster("original") }), 1);
+});

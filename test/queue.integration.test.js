@@ -25,7 +25,8 @@ async function start(context, env = {}) {
       return response.end(["#EXTM3U",
         `#EXTINF:-1 group-title="Movies",Movie One (2026)\n${base}/movie/1.ts`,
         `#EXTINF:-1 group-title="Movies",Movie Two (2026)\n${base}/movie/2.ts`,
-        ...[1, 2, 3].map((episode) => `#EXTINF:-1 group-title="Series",Show S01E0${episode}\n${base}/series/${episode}.ts`)
+        ...[1, 2, 3].map((episode) => `#EXTINF:-1 group-title="Series",Show S01E0${episode}\n${base}/series/${episode}.ts`),
+        ...[21, 22].map((id) => `#EXTINF:-1 group-title="Series",Listed Twice S01E01\n${base}/series/${id}.ts`)
       ].join("\n"));
     }
     source.requests.push({ url: request.url, range: request.headers.range || null });
@@ -255,4 +256,16 @@ test("orders and cancels waiting jobs in groups", async (context) => {
   assert.equal((await app.queue()).length, 1);
   assert.equal((await app.action({ action: "explode", all: true })).status, 400);
   assert.equal((await app.action({ action: "cancel" })).status, 400);
+});
+
+test("an episode that is listed twice is downloaded once", async (context) => {
+  const app = await startApp(context);
+  const [job, ...others] = await app.add("Listed Twice");
+  assert.equal(others.length, 0);
+  // The other copy would write to the same file while this one is waiting.
+  const { items } = (await app.api("GET", `/api/library/${job.mediaId}`)).body.item;
+  assert.equal(items.length, 2);
+  for (const { id } of items) {
+    assert.equal((await app.api("POST", "/api/queue", { mediaId: job.mediaId, episodeIds: [id] })).status, 500);
+  }
 });
