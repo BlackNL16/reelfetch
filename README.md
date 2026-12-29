@@ -51,6 +51,16 @@ episode number in the title, and the playlist group. It reads numbers such as
 `S01E02`, `S2025 E14`, `1x02`, and `Seizoen 1 Aflevering 2`. Seasons can be a year,
 and season 0 is shown as Specials.
 
+**New** shows what was added to the playlist in the last 30 days, with the latest first.
+The menu counts the titles since your last visit in that browser. ReelFetch compares
+titles and episode numbers, so another provider login or a replaced file does not make
+something new. The first playlist it reads is the starting point. That also goes for a
+playlist that is mostly different, for example from another provider.
+
+Under **Settings → Groups**, an administrator can turn off playlist groups that nobody
+uses. Their titles are left out of browsing, search, and New for every user. Monitored
+titles in those groups keep working.
+
 Labels on posters and episodes show what is queued, downloading, paused, or
 downloaded. **Hide downloaded** leaves out titles you have completely. Opening a
 series selects only the episodes you still need.
@@ -152,6 +162,8 @@ turn each kind of message on or off:
 - A file was not imported automatically, with the reason
 - The playlist could not be loaded three times in a row, and when it works again
 - Downloads are waiting for free disk space
+- Movies and episodes were added to the playlist. This one is off at first, and is sent
+  once a day at the time you choose, if there is something new
 
 Events within 30 seconds are combined into one message.
 

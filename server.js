@@ -17,7 +17,7 @@ const {
 } = require("node:crypto");
 const { SqliteStore } = require("./storage");
 const { importFiles, plainTitle, posterName, remotePath, serviceName } = require("./servarr");
-const { CHANNELS, checkChannel, createNotifier, mergeNotifications, publicNotifications, sendMessage } = require("./notify");
+const { CHANNELS, checkChannel, createNotifier, dailyMessageDate, mergeNotifications, publicNotifications, sendMessage } = require("./notify");
 
 loadEnv(path.join(__dirname, ".env"));
 
@@ -40,6 +40,7 @@ let settings = {
   movieDownloadPath: process.env.MOVIES_DOWNLOAD_DIR || "/downloads/Movies",
   seriesDownloadPath: process.env.SERIES_DOWNLOAD_DIR || "/downloads/Series",
   adultContentEnabled: false,
+  hiddenGroups: [],
   authMode: "none",
   basicUsername: "",
   basicPasswordHash: "",
@@ -375,8 +376,10 @@ async function loadCachedLibrary() {
   try {
     const content = (await gunzip(await fsp.readFile(PLAYLIST_CACHE_FILE))).toString("utf8");
     if (!content.startsWith(playlistCacheHeader())) return;
-    library = parseM3U(content);
     const { mtime } = await fsp.stat(PLAYLIST_CACHE_FILE);
+    const saved = parseM3U(content);
+    trackAdded(saved, mtime.getTime());
+    library = saved;
     libraryMeta = { refreshedAt: mtime.toISOString(), error: null, sourceConfigured: true, itemCount: library.length };
     cachedPlaylistHash = createHash("sha256").update(content).digest("hex");
   } catch (error) {
@@ -409,7 +412,9 @@ async function performLibraryRefresh() {
   const text = await response.text();
   // Some providers answer with an empty page when something is wrong.
   if (!text.includes("#EXTINF")) throw new Error("The playlist has no entries");
-  library = parseM3U(text);
+  const next = parseM3U(text);
+  trackAdded(next, Date.now());
+  library = next;
   await cachePlaylist(text);
   playlistWorks();
   libraryMeta = {
@@ -420,6 +425,7 @@ async function performLibraryRefresh() {
   };
   if (relinkMonitoredMovies(monitored, library)) await saveMonitored();
   await reconcileMonitoredDownloads();
+  sendDailyMessage();
   broadcast("library", libraryMeta);
   return library;
 }
@@ -443,6 +449,10 @@ function freeSpaceSetting(value, fallback) {
   return Number.isFinite(parsed) ? Math.max(0, Math.min(100000, parsed)) : fallback;
 }
 
+function groupNames(value, fallback) {
+  return Array.isArray(value) ? [...new Set(value.filter((name) => typeof name === "string" && name))] : fallback;
+}
+
 async function loadSettings() {
   try {
     const saved = store.loadSettings();
@@ -455,6 +465,7 @@ async function loadSettings() {
         ? saved.seriesDownloadPath.trim()
         : settings.seriesDownloadPath,
       adultContentEnabled: saved.adultContentEnabled === true,
+      hiddenGroups: groupNames(saved.hiddenGroups, []),
       authMode: AUTH_MODES.has(saved.authMode) ? saved.authMode : "none",
       basicUsername: typeof saved.basicUsername === "string" ? saved.basicUsername : "",
       basicPasswordHash: typeof saved.basicPasswordHash === "string" ? saved.basicPasswordHash : "",
@@ -498,6 +509,7 @@ async function saveSettings(next) {
       ? next.seriesDownloadPath.trim()
       : settings.seriesDownloadPath,
     adultContentEnabled: next.adultContentEnabled === true,
+    hiddenGroups: groupNames(next.hiddenGroups, settings.hiddenGroups),
     authMode: AUTH_MODES.has(next.authMode) ? next.authMode : settings.authMode,
     basicUsername: typeof next.basicUsername === "string" ? next.basicUsername.trim() : settings.basicUsername,
     basicPasswordHash: typeof next.basicPasswordHash === "string" ? next.basicPasswordHash : settings.basicPasswordHash,
@@ -611,6 +623,7 @@ function publicSettings() {
     movieDownloadPath: settings.movieDownloadPath,
     seriesDownloadPath: settings.seriesDownloadPath,
     adultContentEnabled: settings.adultContentEnabled,
+    hiddenGroups: settings.hiddenGroups,
     authMode: settings.authMode,
     basicUsername: settings.basicUsername || localAdmin?.username || "",
     basicPasswordConfigured: Boolean(settings.basicPasswordHash || localAdmin?.passwordHash),
@@ -1039,8 +1052,80 @@ async function getStorageStats() {
   };
 }
 
+// Hidden groups only tidy up browsing. Monitored titles in them keep working.
 function visibleLibrary() {
-  return settings.adultContentEnabled ? library : library.filter((item) => !item.isAdult);
+  const hidden = new Set(settings.hiddenGroups);
+  return library.filter((item) => (settings.adultContentEnabled || !item.isAdult) && !hidden.has(item.group));
+}
+
+function groupList() {
+  const groups = new Map();
+  for (const { group, type, isAdult } of library) {
+    if (isAdult && !settings.adultContentEnabled) continue;
+    if (!groups.has(group)) groups.set(group, { name: group, movie: 0, series: 0 });
+    groups.get(group)[type] += 1;
+  }
+  return [...groups.values()].sort((left, right) => left.name.localeCompare(right.name));
+}
+
+const NEW_FOR = 30 * 24 * 60 * 60 * 1000;
+let firstSeen = new Map();
+
+function isNew(entry, now = Date.now()) {
+  return entry.addedAt > now - NEW_FOR;
+}
+
+// Notes when each movie and episode was first seen. Titles are compared, not
+// addresses, so a new login or a replaced file does not make everything new.
+function markAdded(media, seen, now) {
+  const keys = media.map((entry) => {
+    const title = titleOfHistoryKey(downloadKey(entry, entry.items[0]));
+    return entry.items.map((item) => entry.type === "series"
+      ? `${title}|s${Number(item.season) || 0}e${Number(item.episode) || 0}`
+      : downloadKey(entry, item));
+  });
+  const all = new Set(keys.flat());
+  const added = [...all].filter((key) => !seen.has(key));
+  // The first playlist, or one from another provider, is a new starting point.
+  const at = !seen.size || added.length * 2 > all.size ? 0 : now;
+  for (const key of added) seen.set(key, at);
+  media.forEach((entry, index) => {
+    entry.items.forEach((item, position) => { item.addedAt = seen.get(keys[index][position]); });
+    entry.addedAt = entry.items.reduce((latest, item) => Math.max(latest, item.addedAt), 0);
+  });
+  return { added, at };
+}
+
+function trackAdded(media, now) {
+  const { added, at } = markAdded(media, firstSeen, now);
+  if (!added.length) return;
+  try {
+    store.saveFirstSeen(added, at);
+  } catch (error) {
+    console.error("Could not save which titles are new:", error.message);
+  }
+}
+
+function newEpisodeCount(entry, now) {
+  return new Set(entry.items.filter((item) => isNew(item, now)).map((item) => `${item.season}x${item.episode}`)).size;
+}
+
+// One message a day with what was added since the previous one.
+function sendDailyMessage(now = Date.now()) {
+  if (!notifier.wants("added") || !library.length) return;
+  const today = dailyMessageDate(settings.notifications.daily, now);
+  if (!today || store.getMeta("daily-message-date") === today) return;
+  const day = 24 * 60 * 60 * 1000;
+  const since = Math.max(now - 7 * day, Number(store.getMeta("daily-message-at")) || now - day);
+  store.setMeta("daily-message-date", today);
+  store.setMeta("daily-message-at", now);
+  const watched = new Set(monitored.filter((item) => item.enabled).map((item) => item.mediaId));
+  const added = visibleLibrary().filter((entry) => entry.addedAt > since)
+    .sort((left, right) => watched.has(right.id) - watched.has(left.id) || right.addedAt - left.addedAt);
+  for (const entry of added) {
+    const episodes = new Set(entry.items.filter((item) => item.addedAt > since).map((item) => `${item.season}x${item.episode}`)).size;
+    notifier.add("added", entry.type === "movie" ? entry.title : `${entry.title}: ${episodes} episode${episodes === 1 ? "" : "s"}`);
+  }
 }
 
 const searchText = new WeakMap();
@@ -1075,6 +1160,7 @@ function queryLibrary(items, params = new URLSearchParams()) {
   const matching = items.filter((item) => (!group || item.group === group)
     && (!words.length || words.every((word) => searchTextFor(item).includes(word))));
   const matches = type ? matching.filter((item) => item.type === type) : matching.slice();
+  if (params.get("sort") === "added") matches.sort((left, right) => (right.addedAt || 0) - (left.addedAt || 0));
   if (params.get("sort") === "year") matches.sort((left, right) => (right.year || 0) - (left.year || 0));
   const offset = Math.max(0, Math.trunc(Number(params.get("offset"))) || 0);
   const limit = Math.min(200, Math.max(0, Math.trunc(Number(params.get("limit"))) || 0));
@@ -1088,10 +1174,11 @@ function queryLibrary(items, params = new URLSearchParams()) {
 }
 
 function libraryResponse(params) {
-  const items = params.get("hide") === "downloaded"
-    ? visibleLibrary().filter((item) => downloadedCountFor(item) < item.items.length)
-    : visibleLibrary();
-  const result = { ...queryLibrary(items, params), counts: countTypes(visibleLibrary()) };
+  const visible = visibleLibrary();
+  let items = visible;
+  if (params.get("new") === "1") items = items.filter((item) => isNew(item));
+  if (params.get("hide") === "downloaded") items = items.filter((item) => downloadedCountFor(item) < item.items.length);
+  const result = { ...queryLibrary(items, params), counts: countTypes(visible) };
   return { ...result, items: result.items.map((item) => publicMedia(item)), meta: libraryMeta };
 }
 
@@ -1565,12 +1652,15 @@ function publicMedia(item, includeItems = false) {
     seasons: item.seasons || [],
     episodeCount: item.episodeCount || null,
     downloadedCount: downloadedCountFor(item),
+    addedAt: isNew(item) ? item.addedAt : null,
+    newCount: isNew(item) ? newEpisodeCount(item) : 0,
     monitored: Boolean(monitoredItem?.enabled),
     metadataState: monitoredItem?.metadataState || null
   };
   // Stream URLs can contain provider credentials, so they stay on the server.
-  if (includeItems) summary.items = item.items.map(({ url, ...rest }) => ({
+  if (includeItems) summary.items = item.items.map(({ url, addedAt, ...rest }) => ({
     ...rest,
+    isNew: isNew({ addedAt }),
     downloaded: Boolean(historyEntryFor(item, rest))
   }));
   return summary;
@@ -2720,6 +2810,7 @@ const server = http.createServer(async (request, response) => {
         movieDownloadPath,
         seriesDownloadPath,
         adultContentEnabled: body.adultContentEnabled,
+        hiddenGroups: body.hiddenGroups,
         authMode,
         basicUsername,
         basicPasswordHash,
@@ -2840,6 +2931,14 @@ const server = http.createServer(async (request, response) => {
       await refreshLibrary();
       return json(response, 200, libraryResponse(parsed.searchParams));
     }
+    if (request.method === "GET" && parsed.pathname === "/api/new-titles") {
+      const since = Number(parsed.searchParams.get("since")) || 0;
+      return json(response, 200, { count: visibleLibrary().filter((item) => isNew(item) && item.addedAt > since).length });
+    }
+    if (request.method === "GET" && parsed.pathname === "/api/groups") {
+      if (currentUser?.role !== "admin") return json(response, 403, { error: "Administrator access required" });
+      return json(response, 200, { items: groupList() });
+    }
     if (request.method === "GET" && parsed.pathname.startsWith("/api/library/")) {
       const id = decodeURIComponent(parsed.pathname.slice("/api/library/".length));
       const media = library.find((item) => item.id === id);
@@ -2959,6 +3058,7 @@ async function startServer() {
   await loadMonitored();
   await loadDownloadHistory();
   await loadQueueJobs();
+  firstSeen = store.loadFirstSeen();
   await loadCachedLibrary();
   await Promise.all([
     fsp.mkdir(downloadRootForType("movie"), { recursive: true }),
@@ -2974,6 +3074,7 @@ async function startServer() {
   cleanupTimer = setInterval(() => {
     cleanupFinishedQueue();
     retryImports();
+    sendDailyMessage();
     dropSessions((session) => session.expiresAt < Date.now());
   }, 15 * 60 * 1000);
   cleanupTimer.unref();
@@ -3014,6 +3115,7 @@ module.exports = {
   sonarrWantedEpisodes,
   queueJobExpired,
   downloadKey,
+  markAdded,
   shouldQueueDownload,
   monitorInterval
 };

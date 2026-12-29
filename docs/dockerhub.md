@@ -9,6 +9,8 @@ Live TV entries are ignored.
 ## Features
 
 - Search and filter movies and series together, and see what you already have
+- A page with the movies and episodes that are new in the playlist
+- Hide playlist groups you never use
 - A download queue with pause, resume, retry, and priorities, per item or series
 - Downloads that continue after a dropped connection or a restart
 - Automatic downloads for monitored titles, or only for what Sonarr or Radarr misses
@@ -59,8 +61,8 @@ and [Unraid](https://github.com/BlackNL16/reelfetch/blob/main/docs/deployment.md
 | Tag | Contents |
 | --- | --- |
 | `latest` | The newest build |
-| `1.2` | The newest release within 1.2 |
-| `1.2.1` | One fixed release |
+| `1.3` | The newest release within 1.3 |
+| `1.3.0` | One fixed release |
 
 All images support `linux/amd64` and `linux/arm64`. The
 [changelog](https://github.com/BlackNL16/reelfetch/blob/main/CHANGELOG.md) lists

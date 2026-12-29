@@ -7,8 +7,11 @@ const EVENTS = {
   downloads: "Downloads failed",
   imports: "Not imported",
   playlist: "Playlist",
-  storage: "Disk space"
+  storage: "Disk space",
+  added: "New in the playlist"
 };
+// Events that are off until someone turns them on.
+const OPTIONAL_EVENTS = new Set(["added"]);
 const CHANNELS = {
   discord: { label: "Discord", secrets: ["webhook"], fields: [], required: ["webhook"] },
   telegram: { label: "Telegram", secrets: ["token"], fields: ["chatId"], required: ["token", "chatId"] },
@@ -28,13 +31,35 @@ function mergeNotifications(next, previous = {}) {
   }
   for (const event of Object.keys(EVENTS)) {
     const value = next?.events?.[event];
-    merged.events[event] = typeof value === "boolean" ? value : previous.events?.[event] !== false;
+    merged.events[event] = typeof value === "boolean" ? value : previous.events?.[event] ?? !OPTIONAL_EVENTS.has(event);
   }
+  // The daily message follows the clock of whoever set it, not that of the container.
+  const { hour, timeZone } = { ...previous.daily, ...next?.daily };
+  merged.daily = {
+    hour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 18,
+    timeZone: validTimeZone(timeZone) ? timeZone : "UTC"
+  };
   return merged;
 }
 
+function validTimeZone(timeZone) {
+  try {
+    return typeof timeZone === "string" && Boolean(new Intl.DateTimeFormat("en", { timeZone }));
+  } catch {
+    return false;
+  }
+}
+
+// The date, once the chosen hour has passed there. Otherwise null.
+function dailyMessageDate({ hour, timeZone }, now = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23"
+  }).formatToParts(now).map(({ type, value }) => [type, value]));
+  return Number(parts.hour) >= hour ? `${parts.year}-${parts.month}-${parts.day}` : null;
+}
+
 function publicNotifications(settings) {
-  const result = { events: { ...settings.events } };
+  const result = { events: { ...settings.events }, daily: { ...settings.daily } };
   for (const [name, { secrets, fields }] of Object.entries(CHANNELS)) {
     result[name] = { enabled: settings[name].enabled };
     for (const field of fields) result[name][field] = settings[name][field];
@@ -102,10 +127,15 @@ function createNotifier({ getSettings, delay }) {
     }
   }
 
+  function wants(event) {
+    const settings = getSettings();
+    return settings.events[event] && Object.keys(CHANNELS).some((name) => settings[name].enabled);
+  }
+
   return {
+    wants,
     add(event, line) {
-      const settings = getSettings();
-      if (!settings.events[event] || !Object.keys(CHANNELS).some((name) => settings[name].enabled)) return;
+      if (!wants(event)) return;
       pending.set(event, [...(pending.get(event) || []), line]);
       timer ??= setTimeout(flush, delay);
       timer.unref();
@@ -117,4 +147,4 @@ function createNotifier({ getSettings, delay }) {
   };
 }
 
-module.exports = { CHANNELS, buildRequest, checkChannel, createNotifier, formatMessage, mergeNotifications, publicNotifications, sendMessage };
+module.exports = { CHANNELS, buildRequest, checkChannel, createNotifier, dailyMessageDate, formatMessage, mergeNotifications, publicNotifications, sendMessage };

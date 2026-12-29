@@ -77,7 +77,7 @@ docker run -d \
   blacknl/reelfetch:latest
 ```
 
-Use `blacknl/reelfetch:1.2.1` instead of `latest` when you want to pin a
+Use `blacknl/reelfetch:1.3.0` instead of `latest` when you want to pin a
 specific release.
 
 ## Portainer

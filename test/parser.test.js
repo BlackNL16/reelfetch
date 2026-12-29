@@ -20,6 +20,7 @@ const {
   sonarrWantedEpisodes,
   queueJobExpired,
   downloadKey,
+  markAdded,
   shouldQueueDownload,
   monitorInterval
 } = require("../server");
@@ -287,4 +288,23 @@ test("reads years and posters without mistaking a name for a year", () => {
   assert.ok(confidence("Bad Boys", poster("w500")) > confidence("Bad Boys", ""));
   // Playlists also show posters of other movies.
   assert.ok(confidence("Viktoria Plzen at Bournemouth", poster("w500")) < 0.72);
+});
+
+test("knows which titles and episodes are new", () => {
+  const line = (title, id) => `#EXTINF:-1 group-title="Mix",${title}\nhttp://example.test/${/S\d/.test(title) ? "series" : "movie"}/u/p/${id}.mkv`;
+  const playlist = (...lines) => parseM3U(["#EXTM3U", ...lines].join("\n"));
+  const start = [line("Movie A (2020)", 1), line("Movie B (2021)", 2), line("Show S01E01", 3)];
+  const seen = new Map();
+  assert.equal(markAdded(playlist(...start), seen, 1000).at, 0);
+
+  const next = playlist(...start, line("Show S01E02", 4));
+  assert.equal(markAdded(next, seen, 2000).added.length, 1);
+  assert.deepEqual(Object.fromEntries(next.map((item) => [item.title, item.addedAt])), { "Movie A (2020)": 0, "Movie B (2021)": 0, Show: 2000 });
+  assert.deepEqual(next.find((item) => item.title === "Show").items.map((item) => item.addedAt), [0, 2000]);
+
+  // The same titles at another address are not new, and neither is another playlist.
+  assert.equal(markAdded(playlist(line("Movie A (2020)", 99)), seen, 3000).added.length, 0);
+  const other = playlist(line("Movie X (2020)", 1), line("Movie Y (2021)", 2), line("Movie A (2020)", 3));
+  markAdded(other, seen, 4000);
+  assert.deepEqual(other.map((item) => item.addedAt), [0, 0, 0]);
 });

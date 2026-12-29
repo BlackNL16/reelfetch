@@ -237,6 +237,17 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 .queue-hold { padding: 14px 16px; border: 1px solid #6b5a2a; border-radius: 5px; background: #261f0e; }
 .queue-hold strong { font-size: 14px; }
 .queue-hold p { margin: 4px 0 0; color: #d9cda8; font-size: 13px; line-height: 1.5; }
+.group-card + .group-card { margin-top: 14px; }
+.group-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; font-size: 13px; }
+.group-heading strong { flex: 1; }
+.text-button { padding: 2px 0; border: 0; background: transparent; color: #55aaff; font-size: 12px; font-weight: 600; cursor: pointer; }
+.group-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); column-gap: 28px; }
+.group-grid .settings-toggle.compact { margin-top: 0; padding: 9px 0; border-bottom: 0; cursor: pointer; }
+.group-loading { color: var(--muted); font-size: 12px; }
+.daily-hour { max-width: 210px; margin-top: 14px; }
+.media-meta b { color: #6cb8ff; font-weight: 600; }
+.episode-status.is-new { color: #6cb8ff; }
+#new-count:not(:empty) { padding: 1px 6px; border-radius: 9px; background: var(--accent); color: #fff; text-align: center; }
 .channel-grid .settings-toggle.compact { margin-top: 0; padding: 4px 0 10px; border-top: 0; }
 .queue-section > header { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; min-height: 32px; margin-bottom: 10px; }
 .queue-section h2 { margin: 0; font: 700 16px/1.2 "Manrope", sans-serif; }
@@ -467,7 +478,7 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
   .inspector-close { position: sticky; z-index: 1; top: 0; width: 100%; height: 48px; display: flex; align-items: center; gap: 9px; padding: 0 16px; border: 0; border-bottom: 1px solid var(--line); background: #0d1b27; color: var(--text); cursor: pointer; font-size: 14px; font-weight: 600; }
   .download-status { display: none; }
   .nav-item { position: relative; }
-  .nav-item small#queue-count:not(:empty) { position: absolute; top: 3px; left: calc(50% + 5px); display: block; min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 12px; text-align: center; }
+  .nav-item small#queue-count:not(:empty), .nav-item small#new-count:not(:empty) { position: absolute; top: 3px; left: calc(50% + 5px); display: block; min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 12px; text-align: center; }
 }
 
 @media (max-width: 650px) {

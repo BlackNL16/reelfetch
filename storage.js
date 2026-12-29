@@ -32,6 +32,14 @@ class SqliteStore {
         expires_at INTEGER NOT NULL
       )
     `);
+    // When each title and episode was first in the playlist. 0 means it was there
+    // before ReelFetch kept track.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS first_seen (
+        title_key TEXT PRIMARY KEY,
+        added_at INTEGER NOT NULL
+      ) WITHOUT ROWID
+    `);
     this.importLegacyFiles(legacyFiles);
   }
 
@@ -313,6 +321,26 @@ class SqliteStore {
 
   deleteExpiredSessions(now) {
     this.db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now);
+  }
+
+  loadFirstSeen() {
+    return new Map(this.db.prepare("SELECT title_key AS key, added_at AS at FROM first_seen").all().map(({ key, at }) => [key, at]));
+  }
+
+  saveFirstSeen(keys, addedAt) {
+    const insert = this.db.prepare("INSERT OR IGNORE INTO first_seen(title_key, added_at) VALUES (?, ?)");
+    this.transaction(() => keys.forEach((key) => insert.run(key, addedAt)));
+  }
+
+  getMeta(key) {
+    return this.db.prepare("SELECT meta_value AS value FROM storage_meta WHERE meta_key = ?").get(key)?.value ?? null;
+  }
+
+  setMeta(key, value) {
+    this.db.prepare(`
+      INSERT INTO storage_meta(meta_key, meta_value) VALUES (?, ?)
+      ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value
+    `).run(key, String(value));
   }
 
   checkpoint() {

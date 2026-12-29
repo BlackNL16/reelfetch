@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0 - 2026-12-30
+
+### Added
+
+- A **New** page with the movies and episodes that were added to the playlist in the last
+  30 days. The menu shows how many there are since your last visit. Opening a series there
+  selects only its new episodes
+- An optional daily message with what was added, with the monitored titles first
+- Playlist groups can be hidden under **Settings → Groups**
+
+ReelFetch starts keeping track after this update, so the New page is empty at first.
+
 ## 1.2.1 - 2026-12-29
 
 ### Added

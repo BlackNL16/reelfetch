@@ -2,6 +2,7 @@ const icons = {
   library: '<svg viewBox="0 0 24 24"><path d="M4 5.5h16v13H4zM8 5.5v13M16 5.5v13"/></svg>',
   movie: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5l3 4m1-4 3 4m1-4 3 4M3 10h18"/></svg>',
   series: '<svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="13" rx="2"/><path d="m9 3 3 3 3-3"/></svg>',
+  added: '<svg viewBox="0 0 24 24"><path d="M12 3l2.2 5.6L20 11l-5.8 2.4L12 19l-2.2-5.6L4 11l5.8-2.4zM19 17v4M17 19h4"/></svg>',
   queue: '<svg viewBox="0 0 24 24"><path d="M4 6h11M4 12h11M4 18h7M18 15v6m-3-3 3 3 3-3"/></svg>',
   search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>',
   refresh: '<svg viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 8A7 7 0 0 1 18 6l2 6M18 16a7 7 0 0 1-11.9 2L4 12"/></svg>',
@@ -21,8 +22,9 @@ const icons = {
 };
 
 const PAGE_SIZE = 80;
-const ROUTES = { library: "library", movies: "movie", series: "series", queue: "queue", monitored: "monitor" };
-const LIBRARY_VIEWS = { library: "all", movie: "movie", series: "series" };
+const ROUTES = { new: "new", "new/movies": "new", "new/series": "new", library: "library", movies: "movie", series: "series", queue: "queue", monitored: "monitor" };
+const ROUTE_TYPES = { "new/movies": "movie", "new/series": "series" };
+const LIBRARY_VIEWS = { new: "all", library: "all", movie: "movie", series: "series" };
 
 const state = {
   library: [],
@@ -39,6 +41,10 @@ const state = {
   genre: "all",
   sort: "title",
   hideDownloaded: false,
+  onlyNew: false,
+  newCount: 0,
+  newSince: 0,
+  groupList: null,
   queue: [],
   holds: [],
   details: new Map(),
@@ -54,6 +60,7 @@ const state = {
     movieDownloadPath: "",
     seriesDownloadPath: "",
     adultContentEnabled: false,
+    hiddenGroups: [],
     authMode: "none",
     basicUsername: "",
     basicPasswordConfigured: false,
@@ -104,7 +111,12 @@ const loadMoreObserver = new IntersectionObserver((entries) => {
 
 app.addEventListener("click", (event) => {
   const link = event.target.closest("[data-view]");
-  if (link) window.location.hash = `#/${link.dataset.view}`;
+  if (link) {
+    const address = `#/${link.dataset.view}`;
+    // Opening the page you are on shows what was added in the meantime.
+    if (window.location.hash === address && state.onlyNew && !state.settingsOpen) openNew();
+    else window.location.hash = address;
+  }
   const card = event.target.closest("[data-media]");
   if (card) selectMedia(card.dataset.media);
 });
@@ -203,8 +215,8 @@ function movieStatus(item) {
 }
 
 function renderEpisodeStatus(mediaId, file) {
-  const status = fileStatus(mediaId, file);
-  return `<small class="episode-status is-${status || "available"}" data-episode-status="${escapeHtml(file.id)}">${STATUS_LABELS[status] || "Available"}</small>`;
+  const status = fileStatus(mediaId, file) || (file.isNew ? "new" : "available");
+  return `<small class="episode-status is-${status}" data-episode-status="${escapeHtml(file.id)}">${{ ...STATUS_LABELS, new: "New", available: "Available" }[status]}</small>`;
 }
 
 function addButtonLabel(item, selectedCount) {
@@ -258,6 +270,15 @@ function formatMoment(value) {
     : `${date.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
 }
 
+function formatDay(value) {
+  const date = new Date(value);
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
 function formatDuration(seconds) {
   if (seconds < 60) return "less than a minute";
   const minutes = Math.round(seconds / 60);
@@ -305,6 +326,7 @@ function render() {
   const libraryView = state.activeNav in LIBRARY_VIEWS;
   const monitoredCount = state.monitored.filter((item) => item.enabled).length;
   const [title, subtitle] = {
+    new: ["New", "Added to the playlist in the last 30 days"],
     queue: ["Queue", '<span id="queue-summary"></span>'],
     monitor: ["Monitored", `${monitoredCount} titles watched for new availability`]
   }[state.activeNav] || [
@@ -321,6 +343,7 @@ function render() {
           <button class="nav-item ${activeNav === "library" ? "active" : ""}" data-view="library">${icons.library}<span>Library</span></button>
           <button class="nav-item ${activeNav === "movie" ? "active" : ""}" data-view="movies">${icons.movie}<span>Movies</span><small id="movie-count"></small></button>
           <button class="nav-item ${activeNav === "series" ? "active" : ""}" data-view="series">${icons.series}<span>Series</span><small id="series-count"></small></button>
+          <button class="nav-item ${activeNav === "new" ? "active" : ""}" data-view="new">${icons.added}<span>New</span><small id="new-count"></small></button>
           <button class="nav-item ${activeNav === "queue" ? "active" : ""}" data-view="queue">${icons.queue}<span>Queue</span><small id="queue-count"></small></button>
           <button class="nav-item ${activeNav === "monitor" ? "active" : ""}" data-view="monitored">${icons.activity}<span>Monitored</span><small>${monitoredCount}</small></button>
           ${state.auth.user?.role === "admin" ? `<button class="nav-item settings-link ${activeNav === "settings" ? "active" : ""}" id="open-settings">${icons.settings}<span>Settings</span></button>` : ""}
@@ -353,7 +376,7 @@ function render() {
               <div class="filters">
                 <label class="hide-downloaded"><input type="checkbox" id="hide-downloaded" ${state.hideDownloaded ? "checked" : ""}><span class="check-ui">${icons.check}</span>Hide downloaded</label>
                 <select id="genre" aria-label="Filter by group"></select>
-                <select id="sort" aria-label="Sort library">
+                <select id="sort" aria-label="Sort library" ${state.onlyNew ? "hidden" : ""}>
                   <option value="title" ${state.sort === "title" ? "selected" : ""}>Title A–Z</option>
                   <option value="year" ${state.sort === "year" ? "selected" : ""}>Newest release</option>
                 </select>
@@ -401,6 +424,7 @@ function setText(selector, text) {
 }
 
 function updateCounts() {
+  setText("#new-count", state.newCount ? formatNumber(state.newCount) : "");
   setText("#movie-count", formatNumber(state.counts.movie));
   setText("#series-count", formatNumber(state.counts.series));
   setText("#library-summary", state.loading && !state.total
@@ -408,12 +432,23 @@ function updateCounts() {
     : `${formatNumber(state.selectedType === "all" ? state.counts.movie + state.counts.series : state.counts[state.selectedType])} titles`);
 }
 
+function episodeCount(count) {
+  return `${count} episode${count === 1 ? "" : "s"}`;
+}
+
+function newMeta(item) {
+  const what = item.type === "movie" ? item.year
+    : item.newCount >= item.episodeCount ? "New series" : `${item.newCount} new episode${item.newCount === 1 ? "" : "s"}`;
+  const day = formatDay(item.addedAt);
+  return [what, item.addedAt > state.newSince ? `<b>${day}</b>` : day].filter(Boolean).join(" · ");
+}
+
 function renderCard(item, jobs) {
   return `
                 <button class="media-card ${state.selected?.id === item.id ? "selected" : ""}" data-media="${escapeHtml(item.id)}">
                   <span class="poster-frame">${mediaPoster(item)}<span data-badge="${escapeHtml(item.id)}">${renderBadge(item, jobs)}</span></span>
                   <span class="media-title">${escapeHtml(item.title)}</span>
-                  <span class="media-meta">${[item.year, item.type === "series" ? `${item.episodeCount} episode${item.episodeCount === 1 ? "" : "s"}` : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
+                  <span class="media-meta">${state.onlyNew ? newMeta(item) : [item.year, item.type === "series" ? episodeCount(item.episodeCount) : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
                 </button>`;
 }
 
@@ -425,6 +460,7 @@ function renderCards(items) {
 function renderEmptyLibrary() {
   if (state.meta.error) return `<div class="empty-state">${icons.library}<h2>The library could not be loaded</h2><p>Check the message above and try again.</p></div>`;
   if (state.meta.sourceConfigured === false) return `<div class="empty-state">${icons.library}<h2>No playlist yet</h2><p>An administrator can add the M3U address in Settings.</p></div>`;
+  if (state.onlyNew && !state.search && state.genre === "all" && !state.hideDownloaded) return `<div class="empty-state">${icons.added}<h2>Nothing new yet</h2><p>ReelFetch remembers what is in your playlist. Titles and episodes that are added from now on appear here.</p></div>`;
   return `<div class="empty-state">${icons.search}<h2>No titles found</h2><p>Adjust your search or filters and try again.</p></div>`;
 }
 
@@ -434,10 +470,10 @@ function updateLibraryView() {
   const tabs = document.querySelector("#type-tabs");
   if (!tabs) return;
   tabs.innerHTML = [
-    ["library", "All", state.matches.movie + state.matches.series],
-    ["movies", "Movies", state.matches.movie],
-    ["series", "Series", state.matches.series]
-  ].map(([view, label, count]) => `<button class="${ROUTES[view] === state.activeNav ? "active" : ""}" data-view="${view}" aria-pressed="${ROUTES[view] === state.activeNav}">${label} <span>${formatNumber(count)}</span></button>`).join("");
+    ["all", state.onlyNew ? "new" : "library", "All", state.matches.movie + state.matches.series],
+    ["movie", state.onlyNew ? "new/movies" : "movies", "Movies", state.matches.movie],
+    ["series", state.onlyNew ? "new/series" : "series", "Series", state.matches.series]
+  ].map(([type, view, label, count]) => `<button class="${type === state.selectedType ? "active" : ""}" data-view="${view}" aria-pressed="${type === state.selectedType}">${label} <span>${formatNumber(count)}</span></button>`).join("");
   document.querySelector("#genre").innerHTML = `<option value="all">All groups</option>${state.groups.map((group) => `<option value="${escapeHtml(group)}" ${state.genre === group ? "selected" : ""}>${escapeHtml(group)}</option>`).join("")}`;
   document.querySelector("#media-grid").innerHTML = state.loading
     ? Array.from({ length: 12 }, () => '<div class="media-card skeleton"><div></div><span></span><small></small></div>').join("")
@@ -535,7 +571,8 @@ const NOTIFICATION_EVENTS = {
   downloads: ["Failed downloads", "After the automatic retries."],
   imports: ["Files that were not imported", "For automatic imports into Sonarr and Radarr."],
   playlist: ["Playlist problems", "After three failed refreshes, and when it works again."],
-  storage: ["Low disk space", "When downloads start waiting for free space."]
+  storage: ["Low disk space", "When downloads start waiting for free space."],
+  added: ["New movies and episodes", "Once a day, if something was added. Monitored titles come first."]
 };
 
 function renderNotificationSettings() {
@@ -559,7 +596,10 @@ function renderNotificationSettings() {
                 </section>
                 <section class="settings-card">
                   <div class="settings-section-title"><strong>Send a message for</strong></div>
-                  ${Object.entries(NOTIFICATION_EVENTS).map(([event, [title, help]]) => toggle(`notify-${event}`, notifications?.events?.[event] !== false, title, help)).join("")}
+                  ${Object.entries(NOTIFICATION_EVENTS).map(([event, [title, help]]) => toggle(`notify-${event}`, notifications?.events?.[event] ?? event !== "added", title, help)).join("")}
+                  <label class="field-label daily-hour" for="daily-hour">Time of the daily message
+                    <select id="daily-hour">${Array.from({ length: 24 }, (_, hour) => `<option value="${hour}" ${hour === (notifications?.daily?.hour ?? 18) ? "selected" : ""}>${String(hour).padStart(2, "0")}:00</option>`).join("")}</select>
+                  </label>
                 </section>
               </section>`;
 }
@@ -573,7 +613,8 @@ function readChannel(name) {
 function readNotifications() {
   return {
     ...Object.fromEntries(Object.keys(NOTIFICATION_CHANNELS).map((name) => [name, readChannel(name)])),
-    events: Object.fromEntries(Object.keys(NOTIFICATION_EVENTS).map((event) => [event, document.querySelector(`#notify-${event}`).checked]))
+    events: Object.fromEntries(Object.keys(NOTIFICATION_EVENTS).map((event) => [event, document.querySelector(`#notify-${event}`).checked])),
+    daily: { hour: Number(document.querySelector("#daily-hour").value), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
   };
 }
 
@@ -602,6 +643,42 @@ async function testChannel(button) {
   }
 }
 
+function renderGroupSettings() {
+  if (!state.groupList) return '<p class="group-loading">Loading groups…</p>';
+  if (!state.groupList.length) return '<p class="group-loading">The playlist has no groups yet.</p>';
+  const hidden = new Set(state.settings.hiddenGroups);
+  const amount = ({ movie, series }) => [
+    movie && `${formatNumber(movie)} movie${movie === 1 ? "" : "s"}`,
+    series && `${formatNumber(series)} series`
+  ].filter(Boolean).join(", ");
+  return [["Movies", (group) => group.movie >= group.series], ["Series", (group) => group.series > group.movie]].map(([title, belongs]) => {
+    const groups = state.groupList.filter(belongs);
+    if (!groups.length) return "";
+    return `<section class="settings-card group-card">
+                  <div class="group-heading"><strong>${title}</strong><button type="button" class="text-button" data-all-groups="on">Show all</button><button type="button" class="text-button" data-all-groups="off">Hide all</button></div>
+                  <div class="group-grid">${groups.map((group) => `<label class="settings-toggle compact"><span><strong>${escapeHtml(group.name)}</strong><small>${amount(group)}</small></span><input type="checkbox" data-group="${escapeHtml(group.name)}" ${hidden.has(group.name) ? "" : "checked"}><i></i></label>`).join("")}</div>
+                </section>`;
+  }).join("");
+}
+
+async function loadGroups() {
+  const response = await fetch("/api/groups").catch(() => null);
+  if (!response?.ok) return;
+  state.groupList = (await response.json()).items;
+  const panel = document.querySelector("#group-settings");
+  if (panel) panel.innerHTML = renderGroupSettings();
+}
+
+// Groups that are missing from the playlist right now stay hidden.
+function readHiddenGroups() {
+  const listed = [...document.querySelectorAll("[data-group]")];
+  const names = new Set(listed.map((input) => input.dataset.group));
+  return [
+    ...state.settings.hiddenGroups.filter((name) => !names.has(name)),
+    ...listed.filter((input) => !input.checked).map((input) => input.dataset.group)
+  ];
+}
+
 function renderSettings() {
   return `
     <div class="modal-backdrop" id="settings-backdrop">
@@ -614,6 +691,7 @@ function renderSettings() {
           <div class="settings-layout">
             <nav class="settings-tabs" aria-label="Settings sections">
               <button type="button" class="${state.settingsTab === "general" ? "active" : ""}" data-settings-tab="general" aria-selected="${state.settingsTab === "general"}">${icons.settings}<span><strong>General</strong><small>Source and folders</small></span></button>
+              <button type="button" class="${state.settingsTab === "groups" ? "active" : ""}" data-settings-tab="groups" aria-selected="${state.settingsTab === "groups"}">${icons.folder}<span><strong>Groups</strong><small>What you see</small></span></button>
               <button type="button" class="${state.settingsTab === "integrations" ? "active" : ""}" data-settings-tab="integrations" aria-selected="${state.settingsTab === "integrations"}">${icons.activity}<span><strong>Integrations</strong><small>Sonarr and Radarr</small></span></button>
               <button type="button" class="${state.settingsTab === "notifications" ? "active" : ""}" data-settings-tab="notifications" aria-selected="${state.settingsTab === "notifications"}">${icons.bell}<span><strong>Notifications</strong><small>Messages to you</small></span></button>
               <button type="button" class="${state.settingsTab === "authentication" ? "active" : ""}" data-settings-tab="authentication" aria-selected="${state.settingsTab === "authentication"}">${icons.check}<span><strong>Authentication</strong><small>Login and OIDC</small></span></button>
@@ -661,6 +739,11 @@ function renderSettings() {
                   </label>
                   <div class="privacy-note"><span>${icons.check}</span><p>Disabled by default and enforced by the server, including direct queue requests.</p></div>
                 </section>
+              </section>
+
+              <section class="settings-panel ${state.settingsTab === "groups" ? "active" : ""}" data-settings-panel="groups">
+                <div class="panel-heading"><h3>Groups</h3><p>Turn off playlist groups you never use. Their titles no longer show up in browsing, search, and New, for every user. Monitored titles keep working.</p></div>
+                <div id="group-settings">${renderGroupSettings()}</div>
               </section>
 
               <section class="settings-panel ${state.settingsTab === "integrations" ? "active" : ""}" data-settings-panel="integrations">
@@ -1209,7 +1292,15 @@ function bindEvents() {
     pendingSettingsTab = null;
     state.settingsOpen = true;
     state.settingsTab = "general";
+    state.groupList = null;
     render();
+    loadGroups();
+  });
+  document.querySelector("#group-settings")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-all-groups]");
+    if (!button) return;
+    button.closest(".group-card").querySelectorAll("[data-group]").forEach((input) => { input.checked = button.dataset.allGroups === "on"; });
+    settingsDirty = true;
   });
   document.querySelector("#close-settings")?.addEventListener("click", closeSettings);
   document.querySelector("#cancel-settings")?.addEventListener("click", closeSettings);
@@ -1347,9 +1438,17 @@ function selectMedia(id) {
 
 // Each view has its own address, so reload, bookmarks, and Back work.
 function applyRoute() {
-  const view = ROUTES[window.location.hash.replace(/^#\/?/, "")] || "library";
-  const type = LIBRARY_VIEWS[view];
-  const typeChanged = type && type !== state.selectedType;
+  const route = window.location.hash.replace(/^#\/?/, "");
+  const view = ROUTES[route] || "library";
+  const type = ROUTE_TYPES[route] || LIBRARY_VIEWS[view];
+  const onlyNew = view === "new";
+  const typeChanged = type && (type !== state.selectedType || onlyNew !== state.onlyNew);
+  if (type && onlyNew !== state.onlyNew) {
+    state.onlyNew = onlyNew;
+    // This page selects the new episodes, the others everything you still need.
+    state.selectedEpisodes = new Map();
+    if (onlyNew) state.newSince = lastNewVisit();
+  }
   state.activeNav = view;
   state.detailOpen = false;
   if (typeChanged) {
@@ -1363,6 +1462,38 @@ function applyRoute() {
     if (state.loading) loadLibrary({ quiet: true });
   }
   window.scrollTo(0, 0);
+}
+
+// Remembered per browser. Without storage, it lasts until the page closes.
+let newVisit = 0;
+function lastNewVisit() {
+  try {
+    return Number(localStorage.getItem("reelfetch-new-visit")) || newVisit;
+  } catch {
+    return newVisit;
+  }
+}
+
+function rememberNewVisit(moment) {
+  newVisit = moment;
+  try {
+    localStorage.setItem("reelfetch-new-visit", moment);
+  } catch {}
+}
+
+function openNew() {
+  state.newSince = lastNewVisit();
+  state.details.clear();
+  loadLibrary({ quiet: true });
+}
+
+async function loadNewCount() {
+  const since = lastNewVisit();
+  const response = await fetch(`/api/new-titles?since=${since}`).catch(() => null);
+  // The New page may have been opened in the meantime.
+  if (!response?.ok || since !== lastNewVisit()) return;
+  state.newCount = (await response.json()).count;
+  updateCounts();
 }
 
 // Tests what is typed in the form, before it is saved.
@@ -1473,7 +1604,8 @@ function requestSettingsTab(tab) {
 }
 
 function libraryParams(offset = 0) {
-  const params = new URLSearchParams({ sort: state.sort, limit: PAGE_SIZE, offset });
+  const params = new URLSearchParams({ sort: state.onlyNew ? "added" : state.sort, limit: PAGE_SIZE, offset });
+  if (state.onlyNew) params.set("new", "1");
   if (state.selectedType !== "all") params.set("type", state.selectedType);
   if (state.genre !== "all") params.set("group", state.genre);
   if (state.hideDownloaded) params.set("hide", "downloaded");
@@ -1488,6 +1620,10 @@ function applyLibrary(data) {
   for (const key of ["total", "counts", "matches", "groups"]) state[key] = data[key];
   state.loadingMore = false;
   state.loadMoreFailed = false;
+  if (state.onlyNew && state.meta.refreshedAt) {
+    rememberNewVisit(new Date(state.meta.refreshedAt).getTime());
+    state.newCount = 0;
+  }
   const current = data.items.find((item) => item.id === state.selected?.id);
   if (!current) state.detailOpen = false;
   state.selected = current || data.items[0] || null;
@@ -1589,14 +1725,32 @@ async function addSelectedToQueue() {
   toast(`${media.type === "series" ? `${data.items.length} episode${data.items.length === 1 ? "" : "s"} of ${media.title}` : media.title} added to the queue`, { view: "queue", action: "View queue" });
 }
 
+// What is selected at first: everything not downloaded, or only the new episodes.
+function neededEpisodes(series) {
+  return firstVersions(series.items).filter((episode) => !fileStatus(series.id, episode) && (!state.onlyNew || episode.isNew));
+}
+
 // Opens the first season that still has something to download.
 function firstOpenSeason(series) {
-  const open = series.items.filter((episode) => !fileStatus(series.id, episode)).map((episode) => episode.season);
+  const open = neededEpisodes(series).map((episode) => episode.season);
   return series.seasons.find((season) => open.includes(season)) ?? series.seasons[0] ?? null;
 }
 
+function selectNeededEpisodes(series) {
+  if (!state.selectedEpisodes.has(series.id)) {
+    state.selectedEpisodes.set(series.id, new Set(neededEpisodes(series).map((episode) => episode.id)));
+  }
+  state.expandedSeason = firstOpenSeason(series);
+}
+
 async function loadMediaDetails(mediaId) {
-  if (state.details.has(mediaId)) return;
+  if (state.details.has(mediaId)) {
+    if (!state.selectedEpisodes.has(mediaId)) {
+      selectNeededEpisodes(state.details.get(mediaId));
+      if (state.selected?.id === mediaId) updateInspector();
+    }
+    return;
+  }
   const summary = state.library.find((item) => item.id === mediaId);
   if (!summary || summary.type !== "series") return;
   try {
@@ -1604,9 +1758,7 @@ async function loadMediaDetails(mediaId) {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not load series details");
     state.details.set(mediaId, data.item);
-    if (!state.selectedEpisodes.has(mediaId)) {
-      state.selectedEpisodes.set(mediaId, new Set(firstVersions(data.item.items).filter((episode) => !fileStatus(mediaId, episode)).map((episode) => episode.id)));
-    }
+    selectNeededEpisodes(data.item);
     state.expandedSeason = firstOpenSeason(data.item);
     if (state.selected?.id === mediaId) updateInspector();
   } catch (error) {
@@ -1862,6 +2014,7 @@ async function saveSettings(event, options = {}) {
     [`${name}Path`, document.querySelector(`#${name}-path`)?.value ?? state.settings[`${name}Path`]]
   ]));
   const minFreeGb = document.querySelector("#min-free-gb").value;
+  const hiddenGroups = readHiddenGroups();
   const notifications = readNotifications();
   const queueRetentionHours = Number(document.querySelector("#queue-retention-hours")?.value || 24);
   const monitorIntervalMinutes = Number(document.querySelector("#monitor-interval-minutes")?.value || 15);
@@ -1881,6 +2034,7 @@ async function saveSettings(event, options = {}) {
         movieDownloadPath,
         seriesDownloadPath,
         adultContentEnabled,
+        hiddenGroups,
         authMode,
         basicUsername,
         basicPassword,
@@ -1920,7 +2074,10 @@ async function saveSettings(event, options = {}) {
     }
     state.selected = null;
     state.details.clear();
+    if (settings.hiddenGroups.includes(state.genre)) state.genre = "all";
     await loadLibrary();
+    loadGroups();
+    loadNewCount();
   } catch (error) {
     toast(error.message, { error: true });
   } finally {
@@ -1951,6 +2108,7 @@ events.addEventListener("holds", (event) => {
 });
 events.addEventListener("progress", (event) => updateQueueProgress(JSON.parse(event.data)));
 events.addEventListener("library", (event) => {
+  loadNewCount();
   state.meta = { ...state.meta, ...JSON.parse(event.data) };
   updateSourceStatus();
 });
@@ -1966,7 +2124,8 @@ async function initialize() {
   await Promise.all([
     loadQueue(),
     loadStorage(),
-    loadMonitored()
+    loadMonitored(),
+    loadNewCount()
   ]);
 }
 
