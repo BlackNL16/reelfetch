@@ -15,7 +15,8 @@
   movie or a series, and no longer a word like "Show" in the title
 - More titles are matched with Sonarr and Radarr, such as "Baptiste - 2019",
   "1: Iron Man (2008) 4K HDR", and "Aladdin (2019)(NL Gesproken)"
-- Movies without a year are matched by their TMDB poster when Radarr has the same one
+- Movies without a year are matched when both the title and the TMDB poster are the same
+  as in Radarr
 
 ### Fixed
 

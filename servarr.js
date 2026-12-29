@@ -64,16 +64,23 @@ function findEntry(type, entries, { title, year = null, providerId = null, poste
       if (sameTitle.length) break;
     }
   }
-  // Remakes often share a title, so a movie without a year needs the same poster.
+  // Remakes often share a title, so a movie without a year also needs the same
+  // poster. The poster alone is not enough, because playlists mix them up.
   if (type === "movie") {
     const wanted = posterName(poster);
+    const name = withoutYear(plainTitle(title));
     return wanted && !year
-      ? only(entries.filter((entry) => (entry.images || []).some((image) => posterName(image.remoteUrl) === wanted)))
+      ? only(entries.filter((entry) => names(entry).some((other) => withoutYear(other) === name)
+        && (entry.images || []).some((image) => posterName(image.remoteUrl) === wanted)))
       : null;
   }
   if (year) return null;
-  return only(entries.filter((entry) => compact(entry.title) === compact(title)))
-    || only(entries.filter((entry) => names(entry).some((name) => compact(name) === compact(title))));
+  for (const wanted of new Set([title, plainTitle(title)].map(compact))) {
+    const match = only(entries.filter((entry) => compact(entry.title) === wanted))
+      || only(entries.filter((entry) => names(entry).some((name) => compact(name) === wanted)));
+    if (match) return match;
+  }
+  return null;
 }
 
 // Translates a local file to the path Sonarr or Radarr sees.

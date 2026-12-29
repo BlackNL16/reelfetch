@@ -283,5 +283,8 @@ test("reads years and posters without mistaking a name for a year", () => {
   assert.equal(items[0].group, "Movies");
   assert.equal(titleSimilarity("1917", "1917"), 1);
   const poster = (size) => `https://image.tmdb.org/t/p/${size}/abc.jpg`;
-  assert.equal(metadataConfidence({ title: "Andere titel", logo: poster("w500") }, { title: "Other title", poster: poster("original") }), 1);
+  const confidence = (title, logo) => metadataConfidence({ title, logo }, { title: "Bad Boys", year: 1995, poster: poster("original") });
+  assert.ok(confidence("Bad Boys", poster("w500")) > confidence("Bad Boys", ""));
+  // Playlists also show posters of other movies.
+  assert.ok(confidence("Viktoria Plzen at Bournemouth", poster("w500")) < 0.72);
 });

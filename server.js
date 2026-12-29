@@ -1142,12 +1142,12 @@ function titleSimilarity(left, right) {
 }
 
 function metadataConfidence(item, candidate) {
-  // The playlist can only show this poster if it is the same movie.
-  if (candidate.poster && posterName(item.logo) && posterName(item.logo) === posterName(candidate.poster)) return 1;
   const titleScore = titleSimilarity(plainTitle(item.title), candidate.title);
   const itemYear = Number(item.year) || null;
   const candidateYear = Number(candidate.year) || null;
-  const yearScore = !itemYear || !candidateYear ? 0.1 : itemYear === candidateYear ? 0.2 : Math.abs(itemYear - candidateYear) === 1 ? 0.08 : -0.2;
+  // Playlists sometimes show the poster of another movie, so it only replaces a missing year.
+  const samePoster = posterName(item.logo) && posterName(item.logo) === posterName(candidate.poster);
+  const yearScore = !itemYear || !candidateYear ? (samePoster ? 0.2 : 0.1) : itemYear === candidateYear ? 0.2 : Math.abs(itemYear - candidateYear) === 1 ? 0.08 : -0.2;
   return Math.max(0, Math.min(1, titleScore * 0.8 + yearScore));
 }
 

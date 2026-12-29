@@ -37,7 +37,9 @@ test("matches library entries only when the title is unambiguous", () => {
   assert.equal(id("movie", library, { title: "24: Legacy (2017)", year: 2017 }), 4);
   assert.equal(id("movie", library, { title: "A Star Is Born", poster: poster("w600_and_h900_bestv2", "abc123") }), 3);
   assert.equal(id("movie", library, { title: "A Star Is Born", poster: poster("w500", "other") }), undefined);
-  const shows = [{ id: 1, title: "Baptiste", year: 2019 }, { id: 2, title: "1923", year: 2022 }, { id: 3, title: "Medisch Centrum West", year: 2024 }];
+  assert.equal(id("movie", library, { title: "Another Title", poster: poster("w500", "abc123") }), undefined);
+  const shows = [{ id: 1, title: "Baptiste", year: 2019 }, { id: 2, title: "1923", year: 2022 }, { id: 3, title: "Medisch Centrum West", year: 2024 }, { id: 4, title: "Bluey", year: 2018 }];
+  assert.equal(id("series", shows, { title: "Bluey (NL en ENG Gesproken)" }), 4);
   assert.equal(id("series", shows, { title: "Baptiste - 2019", year: 2019 }), 1);
   assert.equal(id("series", shows, { title: "1923", year: null }), 2);
   assert.equal(id("series", shows, { title: "Medisch Centrum West 2024", year: 2024 }), 3);
