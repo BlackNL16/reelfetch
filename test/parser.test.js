@@ -58,10 +58,33 @@ test("classification is conservative about live entries", () => {
   assert.equal(classifyEntry("UK Live", "BBC One", "http://x/live/1.ts"), "live");
   assert.equal(classifyEntry("Movies", "A Film", "http://x/movie/1.ts"), "movie");
   assert.equal(classifyEntry("Shows", "A Show S02E03", "http://x/series/1.ts"), "series");
+  const xtream = "http://x:8080";
+  assert.equal(classifyEntry("Comedy", "The Truman Show (1998)", `${xtream}/movie/user/pass/1.mkv`), "movie");
+  assert.equal(classifyEntry("Thriller", "10x10 (2018)", `${xtream}/movie/user/pass/2.mkv`), "movie");
+  assert.equal(classifyEntry("MotoGP", "MotoGp S2026 E14", `${xtream}/movie/user/pass/3.mkv`), "series");
+  assert.equal(classifyEntry("Netflix", "No Marker", `${xtream}/series/user/pass/4.mkv`), "series");
+  assert.equal(classifyEntry("Spanje", "A3 Series HD", `${xtream}/user/pass/5`, { typedAddresses: true }), "live");
+  assert.equal(classifyEntry("Sky Cinema", "Movies 24/7", `${xtream}/user/pass/6.ts`, { typedAddresses: true }), "live");
+  assert.equal(classifyEntry("KERSTFILMS", "A Film", "http://x/files/7.ts"), "movie");
+  assert.equal(classifyEntry("KINDERSERIES", "Iets", "http://x/files/8.mp4"), "series");
 });
 
 test("extracts episode markers and sanitizes filenames", () => {
-  assert.deepEqual(episodeInfo("My Show S03E12"), { season: 3, episode: 12, seriesTitle: "My Show" });
+  const read = (title) => {
+    const info = episodeInfo(title);
+    return info && [info.seriesTitle, info.season, info.episode];
+  };
+  assert.deepEqual(read("My Show S03E12"), ["My Show", 3, 12]);
+  assert.deepEqual(read("F1 1994-2017 S1996 E02"), ["F1 1994-2017", 1996, 2]);
+  assert.deepEqual(read("F1 Races 2025 S2025 E100"), ["F1 Races", 2025, 100]);
+  assert.deepEqual(read("Wie is de Mol? S2025 E03"), ["Wie is de Mol?", 2025, 3]);
+  assert.deepEqual(read("NL | My Show - S01.E02 - Pilot"), ["My Show", 1, 2]);
+  assert.deepEqual(read("My Show S00E04"), ["My Show", 0, 4]);
+  assert.deepEqual(read("My Show S01E01E02"), ["My Show", 1, 1]);
+  assert.deepEqual(read("My Show (2023) S01 Ep 5"), ["My Show (2023)", 1, 5]);
+  assert.deepEqual(read("Mijn Serie Seizoen 2 Aflevering 7"), ["Mijn Serie", 2, 7]);
+  assert.deepEqual(read("My Show 1x02"), ["My Show", 1, 2]);
+  for (const title of ["Monster 4x4", "Apollo 13 (1995)", "The Witch: Part 2 (2022)", "Class S 2024"]) assert.equal(read(title), null, title);
   assert.equal(sanitizeName('Bad: Name? <2025>'), "Bad Name 2025");
 });
 
@@ -95,6 +118,24 @@ http://example.test/series/4.mp4`);
   assert.deepEqual(titles({ group: "Drama Movies" }), ["Amélie & Friends (2001)", "Bright Harbor (2024)"]);
   assert.deepEqual([titles({ limit: "3" }).length, titles({ limit: "3", offset: "3" }).length, query({ limit: "3" }).total], [3, 1, 4]);
   assert.equal(titles({ limit: "-5", offset: "x" }).length, 4);
+});
+
+test("groups episodes with a year as the season, and keeps specials and full titles", () => {
+  const line = (title, path, group = "F1 RACES") => `#EXTINF:-1 group-title="${group}",${title}\nhttp://example.test/${path}`;
+  const result = parseM3U(["#EXTM3U",
+    line("F1 1994-2017 S1995 E03", "series/u/p/1.mkv"), line("F1 1994-2017 S1996 E01", "series/u/p/2.mkv"),
+    line("F1 Races 2025 S2025 E01", "series/u/p/3.mkv"), line("F1 Races 2026 S2026 E01", "series/u/p/4.mkv"),
+    line("My Show S00E01", "series/u/p/5.mkv", "Netflix"), line("My Show S01E01", "series/u/p/6.mkv", "Netflix"),
+    line("Dune: Part Two (2024)", "movie/u/p/7.mkv", "Drama"), line("UK: Thor: Ragnarok (2017)", "movie/u/p/8.mkv", "Drama"),
+    line("Game Show Network", "u/p/9", "USA")
+  ].join("\n"));
+  assert.deepEqual(result.map((item) => [item.type, item.title, item.year, item.seasons]), [
+    ["movie", "Dune: Part Two (2024)", 2024, undefined],
+    ["series", "F1 1994-2017", null, [1995, 1996]],
+    ["series", "F1 Races", null, [2025, 2026]],
+    ["series", "My Show", null, [0, 1]],
+    ["movie", "Thor: Ragnarok (2017)", 2017, undefined]
+  ]);
 });
 
 test("carries the adult flag onto grouped series", () => {

@@ -79,7 +79,7 @@ main { min-width: 0; }
 .notice span { color: #ba9c9e; font-size: 12px; }
 .notice button { padding: 7px 11px; border: 1px solid rgb(233 99 99 / 35%); border-radius: 7px; background: transparent; cursor: pointer; font-size: 12px; font-weight: 600; }
 
-.workspace { display: grid; grid-template-columns: minmax(520px, 1fr) 470px; min-height: calc(100vh - 70px); }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 36vw, 470px); min-height: calc(100vh - 70px); }
 .library-panel { min-width: 0; padding: 18px 14px 36px; border-right: 1px solid var(--line); }
 .toolbar, .filters, .segmented, .results-line, .queue-heading, .queue-row, .queue-stats { display: flex; align-items: center; }
 .toolbar { flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
@@ -449,7 +449,6 @@ select { height: 36px; padding: 0 34px 0 12px; border: 1px solid var(--line); bo
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 1120px) {
-  .workspace { grid-template-columns: minmax(440px, 1fr) 420px; }
   .media-grid { grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); }
 }
 

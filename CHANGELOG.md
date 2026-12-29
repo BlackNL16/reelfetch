@@ -7,6 +7,20 @@
 - A ReelFetch logo, in the app, on the sign-in page, in the browser tab, and in the
   Unraid template
 
+### Changed
+
+- Series and movies are recognised better. Seasons with a year, such as
+  "F1 Races 2025 S2025 E14", are grouped into one series
+- The type in the stream address and the playlist group decide whether something is a
+  movie or a series, and no longer a word like "Show" in the title
+
+### Fixed
+
+- TV channels with "Series" or "Movies" in their name stay out of the library
+- Specials (season 0) can be selected
+- Titles such as "Dune: Part Two" keep the word before the colon
+- The details panel is no longer cut off in narrower windows
+
 ## 1.2.0 - 2026-12-28
 
 ### Added

@@ -413,7 +413,7 @@ function renderCard(item, jobs) {
                 <button class="media-card ${state.selected?.id === item.id ? "selected" : ""}" data-media="${escapeHtml(item.id)}">
                   <span class="poster-frame">${mediaPoster(item)}<span data-badge="${escapeHtml(item.id)}">${renderBadge(item, jobs)}</span></span>
                   <span class="media-title">${escapeHtml(item.title)}</span>
-                  <span class="media-meta">${[item.year, item.type === "series" ? `${item.episodeCount} episodes` : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
+                  <span class="media-meta">${[item.year, item.type === "series" ? `${item.episodeCount} episode${item.episodeCount === 1 ? "" : "s"}` : escapeHtml(item.group)].filter(Boolean).join(" · ")}</span>
                 </button>`;
 }
 
@@ -798,7 +798,7 @@ function renderInspector(item) {
             <h2>${escapeHtml(displayItem.title)}</h2>
             <div class="metadata">
               <span>${displayItem.year || "Unknown year"}</span><i></i><span>${escapeHtml(item.group)}</span>
-              ${item.type === "series" ? `<i></i><span>${item.episodeCount} episodes</span>${item.downloadedCount ? `<i></i><span>${item.downloadedCount} downloaded</span>` : ""}` : ""}
+              ${item.type === "series" ? `<i></i><span>${item.episodeCount} episode${item.episodeCount === 1 ? "" : "s"}</span>${item.downloadedCount ? `<i></i><span>${item.downloadedCount} downloaded</span>` : ""}` : ""}
             </div>
           </div>
           ${monitoredItem ? `<span class="metadata-state ${escapeHtml(monitoredItem.metadataState)}">${escapeHtml(monitoredItem.metadataState.replace("-", " "))}</span>` : ""}
@@ -909,6 +909,14 @@ function renderMatchDialog() {
     </div>`;
 }
 
+// The part after "S01E02", or else the number.
+function episodeName(series, episode) {
+  return episode.title
+    .replace(/^.*?(?<![a-z0-9])S\d{1,5}[\s._-]*EP?[\s._]*\d{1,4}(?!\d)/i, "")
+    .replace(series.title, "")
+    .replace(/^[\s\-_.:|]+/, "") || `Episode ${episode.episode ?? ""}`.trim();
+}
+
 function renderSeason(item, season, selectedIds) {
   const episodes = item.items.filter((episode) => episode.season === season).sort((a, b) => a.episode - b.episode);
   const selectedInSeason = episodes.filter((episode) => selectedIds.has(episode.id)).length;
@@ -922,7 +930,7 @@ function renderSeason(item, season, selectedIds) {
         </label>
         <button class="season-expand" data-expand-season="${season}">
           <span class="season-chevron">${icons.chevron}</span>
-          <strong>Season ${season}</strong>
+          <strong>${season === 0 ? "Specials" : `Season ${season}`}</strong>
           <small>${selectedInSeason} of ${episodes.length} selected</small>
         </button>
       </div>
@@ -934,7 +942,7 @@ function renderSeason(item, season, selectedIds) {
               <input type="checkbox" data-episode-id="${episode.id}" ${selectedIds.has(episode.id) ? "checked" : ""}>
               <span class="check-ui">${icons.check}</span>
               <span class="episode-number">${String(episode.episode || 0).padStart(2, "0")}</span>
-              <strong>${escapeHtml(episode.title.replace(item.title, "").replace(/\bS\d{1,2}\s*E\d{1,3}\b/i, "").replace(/^[-\s]+/, "") || `Episode ${episode.episode}`)}</strong>
+              <strong>${escapeHtml(episodeName(item, episode))}</strong>
               ${renderEpisodeStatus(item.id, episode)}
             </label>`).join("")}
         </div>` : ""}
@@ -964,7 +972,7 @@ function queueButton(action, title, icon, attributes) {
 }
 
 function episodeLabel(job) {
-  return job.type === "series" && job.season
+  return job.type === "series" && Number.isInteger(job.season)
     ? `S${String(job.season).padStart(2, "0")}E${String(job.episode || 0).padStart(2, "0")}`
     : "";
 }
@@ -1574,7 +1582,7 @@ async function addSelectedToQueue() {
 // Opens the first season that still has something to download.
 function firstOpenSeason(series) {
   const open = series.items.filter((episode) => !fileStatus(series.id, episode)).map((episode) => episode.season);
-  return series.seasons.find((season) => open.includes(season)) || series.seasons[0] || null;
+  return series.seasons.find((season) => open.includes(season)) ?? series.seasons[0] ?? null;
 }
 
 async function loadMediaDetails(mediaId) {

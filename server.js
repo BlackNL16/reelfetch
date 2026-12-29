@@ -70,6 +70,7 @@ let monitored = [];
 let downloadHistory = [];
 // Lookups by history key, and the titles that have at least one download.
 let historyByKey = new Map();
+let historyBySource = new Map();
 let downloadedTitles = new Set();
 let libraryMeta = { refreshedAt: null, error: null, sourceConfigured: Boolean(settings.playlistUrl) };
 const queue = [];
@@ -136,41 +137,60 @@ function splitExtinf(line) {
   return { metadata: line, title: "" };
 }
 
+// Prefixes such as "NL | ", "UK: ", or "EN - ". Only known codes count before a
+// colon or dash, so "Dune: Part Two" and "Thor: Ragnarok" keep their first word.
+const LANGUAGE_CODES = "NL|BE|EN|ENG|UK|GB|US|USA|CA|AU|DE|GER|AT|CH|FR|FRA|ES|ESP|IT|ITA|PT|PL|TR|SE|NO|DK|FI|RO|GR|RU|AR|IN|LAT|MULTI|VIP|4K|UHD|FHD|HD";
+const TITLE_PREFIX = new RegExp(`^\\s*(?:(?:${LANGUAGE_CODES})\\s*(?::|\\s-\\s)|[A-Z0-9]{2,5}\\s*\\|)\\s*`);
+
 function cleanTitle(title) {
-  return title
-    .replace(/^\s*(?:[A-Z]{2,4}\s*[:|]\s*)+/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  let cleaned = title.replace(/\s+/g, " ").trim();
+  while (TITLE_PREFIX.test(cleaned)) cleaned = cleaned.replace(TITLE_PREFIX, "");
+  return cleaned.trim();
 }
 
+const EPISODE_PATTERNS = [
+  // S01E02, S01 E02, S01.E02, S1 - Ep 2, and a year as the season: S2025 E14
+  { pattern: /(?<![a-z0-9])S(\d{1,5})[\s._-]*EP?[\s._]*(\d{1,4})(?!\d)/i, certain: true },
+  { pattern: /(?<![a-z])(?:season|seizoen|staffel|saison|temporada|stagione)\s*(\d{1,4})[\s,._:-]*(?:episode|aflevering|folge|épisode|episodio|afl|ep)\.?\s*(\d{1,4})(?!\d)/i, certain: true },
+  // 1x02. Two digits for the episode, so "4x4" and "16x9" are left alone.
+  { pattern: /(?<![\w.])(\d{1,2})x(\d{2,3})(?!\w)/i, certain: false }
+];
+
 function episodeInfo(title) {
-  const patterns = [
-    /\bS(\d{1,2})\s*E(\d{1,3})\b/i,
-    /\b(\d{1,2})x(\d{1,3})\b/i,
-    /\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b/i
-  ];
-  for (const pattern of patterns) {
+  for (const { pattern, certain } of EPISODE_PATTERNS) {
     const match = title.match(pattern);
-    if (match) {
-      const markerIndex = match.index || 0;
-      return {
-        season: Number(match[1]),
-        episode: Number(match[2]),
-        seriesTitle: cleanTitle(title.slice(0, markerIndex).replace(/[-_.]+$/, "").trim())
-      };
-    }
+    if (!match) continue;
+    const season = Number(match[1]);
+    let seriesTitle = cleanTitle(title.slice(0, match.index).replace(/[\s\-_.:|]+$/, ""));
+    // With a year as the season, "F1 Races 2024" and "F1 Races 2025" are one series.
+    if (season >= 1900) seriesTitle = seriesTitle.replace(/(?<=\S)\s+(?:19|20)\d{2}$/, "");
+    return { season, episode: Number(match[2]), seriesTitle, certain };
   }
   return null;
 }
 
-function classifyEntry(group, title, url) {
-  const text = `${group} ${title} ${url}`.toLowerCase();
+// Many providers put the type in the address: /movie/, /series/, or /live/.
+function typeFromAddress(url) {
+  const match = String(url).match(/^[a-z]+:\/\/[^/]+(?:\/[^/?]+)*?\/(movies?|vod|series|live)\//i);
+  if (!match) return null;
+  const segment = match[1].toLowerCase();
+  return segment === "series" || segment === "live" ? segment : "movie";
+}
+
+// typedAddresses means that this playlist uses such addresses. An address without
+// a type is then a channel, even when it is called "Series HD" or "Movies 24/7".
+function classifyEntry(group, title, url, { typedAddresses = false } = {}) {
   const episode = episodeInfo(title);
-  if (episode || /\b(series|shows?|episodes?|seasons?)\b/.test(text)) return "series";
-  if (/\b(movie|movies|vod|films?|cinema)\b/.test(text)) return "movie";
-  if (/\b(live|news|sport|sports|radio|24\/7|channel|channels|music)\b/.test(text)) return "live";
-  if (/\.(mp4|mkv|avi|mov|m4v)(?:\?|$)/i.test(url)) return "movie";
-  return "live";
+  const addressType = typeFromAddress(url);
+  if (addressType === "movie" && episode?.certain) return "series";
+  if (addressType) return addressType;
+  if (episode) return "series";
+  const isFile = /\.(mp4|mkv|avi|mov|m4v|wmv|mpg|mpeg|flv)(?:\?|$)/i.test(url);
+  if (typedAddresses && !isFile) return "live";
+  // The group decides, not the title: "The Truman Show" is a movie.
+  if (/\b(\w*series?|shows?|episodes?|seasons?|seizoen(?:en)?)\b/i.test(group)) return "series";
+  if (/\b(movies?|vod|\w*films?|cinema)\b/i.test(group)) return "movie";
+  return isFile ? "movie" : "live";
 }
 
 function isAdultEntry(group, title) {
@@ -188,6 +208,11 @@ function extractYear(title) {
   return matches.length ? Number(matches.at(-1)[1]) : null;
 }
 
+// "Frasier (2023)" has a year. "F1 1994-2017" is a period, not a release year.
+function seriesYear(title) {
+  return /\b\d{4}\s*[-–]\s*\d{4}\b/.test(title) ? null : extractYear(title);
+}
+
 function stableId(value) {
   let hash = 2166136261;
   for (let index = 0; index < value.length; index += 1) {
@@ -200,6 +225,7 @@ function stableId(value) {
 function parseM3U(text) {
   const rows = [];
   const lines = text.split(/\r?\n/);
+  const typedAddresses = lines.some((line) => ["movie", "series"].includes(typeFromAddress(line.trim())));
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index].trim();
     if (!line.startsWith("#EXTINF:")) continue;
@@ -217,7 +243,7 @@ function parseM3U(text) {
     const rawTitle = listedTitle || attributes["tvg-name"] || "Untitled";
     const title = cleanTitle(attributes["tvg-name"] || rawTitle);
     const group = attributes["group-title"] || "Uncategorized";
-    const type = classifyEntry(group, title, url);
+    const type = classifyEntry(group, title, url, { typedAddresses });
     if (type === "live") continue;
     const episode = type === "series" ? episodeInfo(title) : null;
     rows.push({
@@ -230,8 +256,8 @@ function parseM3U(text) {
       logo: attributes["tvg-logo"] || "",
       url,
       year: extractYear(title),
-      season: episode?.season || null,
-      episode: episode?.episode || null
+      season: episode?.season ?? null,
+      episode: episode?.episode ?? null
     });
   }
 
@@ -254,7 +280,7 @@ function parseM3U(text) {
         isAdult: isAdultEntry(episode.group, episode.displayTitle),
         genres: [episode.group],
         logo: episode.logo,
-        year: episode.year,
+        year: seriesYear(episode.displayTitle),
         items: []
       });
     }
@@ -265,7 +291,7 @@ function parseM3U(text) {
 
   const series = [...seriesGroups.values()].map((item) => ({
     ...item,
-    seasons: [...new Set(item.items.map((episode) => episode.season).filter(Boolean))].sort((a, b) => a - b),
+    seasons: [...new Set(item.items.map((episode) => episode.season).filter((season) => season !== null))].sort((a, b) => a - b),
     episodeCount: item.items.length
   }));
 
@@ -1441,6 +1467,7 @@ function titleOfHistoryKey(key) {
 
 function indexDownloadHistory() {
   historyByKey = new Map(downloadHistory.map((entry) => [entry.key, entry]));
+  historyBySource = new Map(downloadHistory.filter((entry) => entry.sourceItemId).map((entry) => [entry.sourceItemId, entry]));
   downloadedTitles = new Set(downloadHistory.map((entry) => titleOfHistoryKey(entry.key)));
 }
 
@@ -1448,8 +1475,10 @@ const mediaTitleKeys = new WeakMap();
 
 function downloadedCountFor(media) {
   if (!mediaTitleKeys.has(media)) mediaTitleKeys.set(media, titleOfHistoryKey(downloadKey(media, media.items[0])));
-  if (!downloadedTitles.has(mediaTitleKeys.get(media))) return 0;
-  return media.items.filter((item) => historyByKey.has(downloadKey(media, item))).length;
+  if (!historyBySource.size && !downloadedTitles.size) return 0;
+  // Building a key for every episode is slow, so only do that for known titles.
+  const known = downloadedTitles.has(mediaTitleKeys.get(media));
+  return media.items.filter((item) => historyBySource.has(item.id) || (known && historyByKey.has(downloadKey(media, item)))).length;
 }
 
 function downloadKey(media, item) {
@@ -1461,7 +1490,8 @@ function downloadKey(media, item) {
 }
 
 function historyEntryFor(media, item) {
-  return historyByKey.get(downloadKey(media, item)) || null;
+  // The stream still counts as downloaded when ReelFetch reads its title differently.
+  return historyByKey.get(downloadKey(media, item)) || historyBySource.get(item.id) || null;
 }
 
 async function recordCompletedDownload(media, item, details = {}) {
@@ -1474,17 +1504,21 @@ async function recordCompletedDownload(media, item, details = {}) {
     type: media.type,
     title: media.title,
     year: media.year || null,
-    season: item.season || null,
-    episode: item.episode || null,
+    season: item.season ?? null,
+    episode: item.episode ?? null,
     completedAt: details.completedAt || new Date().toISOString(),
     destination: details.destination || null,
     totalBytes: details.totalBytes || null,
     source: details.source || "reelfetch"
   };
-  if (existing) Object.assign(existing, record);
+  if (existing) {
+    Object.assign(existing, record);
+    historyBySource.set(item.id, existing);
+  }
   else {
     downloadHistory.push(record);
     historyByKey.set(key, record);
+    historyBySource.set(item.id, record);
     downloadedTitles.add(titleOfHistoryKey(key));
   }
   if (downloadHistory.length > MAX_DOWNLOAD_HISTORY) {
@@ -1599,7 +1633,7 @@ async function removePartial(job) {
 
 function jobName(job) {
   const { season, episode } = job.item;
-  return job.type === "series" && season
+  return job.type === "series" && Number.isInteger(season)
     ? `${job.parentTitle} S${String(season).padStart(2, "0")}E${String(episode || 0).padStart(2, "0")}`
     : job.parentTitle;
 }

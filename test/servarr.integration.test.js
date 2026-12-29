@@ -97,7 +97,7 @@ test("hands finished episodes to Sonarr and reports the outcome", async (context
     if (request.url !== "/playlist.m3u") return response.end(Buffer.alloc(1000, 5));
     const base = `http://127.0.0.1:${source.address().port}`;
     const line = (title, id) => `#EXTINF:-1 group-title="Series",${title}\n${base}/series/${id}.ts`;
-    response.end(["#EXTM3U", line("Show S01E01", 1), ...[2, 3, 4, 5].map((id) => line(`Show S01E0${id}`, id)), line("Show S01E09", 9), line("Other Show S01E01", 4)].join("\n"));
+    response.end(["#EXTM3U", line("Show S01E01", 1), ...[2, 3, 4, 5].map((id) => line(`Show S01E0${id}`, id)), line("Show S01E09", 9), line("Other Show S01E01", 44)].join("\n"));
   });
   for (const server of [sonarr.server, source]) await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   let child;

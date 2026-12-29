@@ -46,6 +46,11 @@ The library covers every movie and series in the playlist, and loads more titles
 as you scroll. Search ignores accents and punctuation. Titles can be filtered by
 playlist group and sorted by title or release year.
 
+ReelFetch sorts entries into movies and series by the type in the stream address, the
+episode number in the title, and the playlist group. It reads numbers such as
+`S01E02`, `S2025 E14`, `1x02`, and `Seizoen 1 Aflevering 2`. Seasons can be a year,
+and season 0 is shown as Specials.
+
 Labels on posters and episodes show what is queued, downloading, paused, or
 downloaded. **Hide downloaded** leaves out titles you have completely. Opening a
 series selects only the episodes you still need.
