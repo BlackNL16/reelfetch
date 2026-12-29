@@ -1,0 +1,30 @@
+name: Update Docker Hub page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/dockerhub.md
+      - .github/workflows/dockerhub-page.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      # Needs a Docker Hub token with read, write, and delete permission. Pinned to
+      # a commit (v5.0.0), because this action receives that token.
+      - name: Update the description and overview
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa
+        with:
+          username: blacknl
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: blacknl/reelfetch
+          short-description: Download movies and series from an M3U playlist, with Sonarr and Radarr import.
+          readme-filepath: ./docs/dockerhub.md

@@ -225,4 +225,8 @@ GitHub Actions runs the tests, and then publishes `linux/amd64` and `linux/arm64
 images to `blacknl/reelfetch`. A push to `main` updates `latest`. When the version
 in `package.json` is new, it is published too, for example as `1.1.0` and `1.1`.
 Published versions are not changed afterwards. The workflow needs a repository secret
-named `DOCKERHUB_TOKEN`, with a Docker Hub token that can read and write.
+named `DOCKERHUB_TOKEN`, with a Docker Hub token that can read, write, and delete.
+
+A second workflow copies [`docs/dockerhub.md`](docs/dockerhub.md) to the overview on
+Docker Hub whenever it changes. Docker Hub only accepts that from a token with
+delete permission.
